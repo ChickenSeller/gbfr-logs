@@ -350,8 +350,8 @@ pub(super) fn reset_emitted_identity_state() {
     LOADS_SENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// Actors whose loadout was sent, as (actor, character type, actor index).
-static LOADS_SENT: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
+/// Actors whose loadout was sent, as (actor, character type, actor index, party slot).
+static LOADS_SENT: Mutex<Vec<(usize, u32, u32, u8)>> = Mutex::new(Vec::new());
 /// Id's dragon form: its own actor, with a placeholder loadout (level 1, no weapon).
 const ID_DRAGON_TYPE: u32 = 0xF575_5C0E;
 
@@ -368,7 +368,15 @@ pub fn pending_load_event(
     if actor.is_null() || character_type == ID_DRAGON_TYPE {
         return None;
     }
-    let key = (actor as usize, character_type, actor_index);
+    // With the member's party slot: an actor object reused with the same character and index for
+    // another member gets that member's loadout too.
+    let stored = read_actor_identity(actor)?;
+    let key = (
+        actor as usize,
+        character_type,
+        actor_index,
+        stored.party_index,
+    );
     if LOADS_SENT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -376,7 +384,7 @@ pub fn pending_load_event(
     {
         return None;
     }
-    let identity = identity_event(read_actor_identity(actor)?, character_type, actor_index);
+    let identity = identity_event(stored, character_type, actor_index);
     let load = load_event_for_actor(actor, &identity)?;
     LOADS_SENT
         .lock()
@@ -555,9 +563,27 @@ pub fn identity_events_for_actor(
 
     let actor_address = actor as usize;
 
-    // The original meter reports player metadata when it changes, not on every
-    // damage event. Our game 2 fallback resolves identities from damage actors,
-    // so explicitly suppress repeat events after the first successful mapping.
+    // Read from the actor every time: the game reuses an actor object, with the same character
+    // and index, for another member when it recreates the party in a new area (a supporter's
+    // Siegfried took over the AI Siegfried's), so an identity cached for the object would name
+    // the wrong member. Only repeats of what was sent are left out (`changed_identity_event`).
+    if let Some(identity) = read_actor_identity(actor) {
+        let previous =
+            cache_actor_identity(actor_address, character_type, actor_index, identity.clone());
+        if previous.as_ref() != Some(&identity) {
+            info!(
+                "Player actor matched directly: actor={actor_address:#x}, actor_index={actor_index}, type={character_type:#010x}, party={}, snapshot_offset={:#x}, name={}",
+                identity.party_index,
+                SNAPSHOT_OFFSET.get().unwrap_or(ACTOR_IDENTITY_SNAPSHOT_OFFSET),
+                identity.display_name.to_string_lossy()
+            );
+        }
+
+        return changed_identity_event(actor_address, identity, character_type, actor_index);
+    }
+
+    // Not readable (still loading): what was last known for this object as this character and
+    // index, sent once.
     if EMITTED_ACTOR_IDENTITIES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -577,21 +603,6 @@ pub fn identity_events_for_actor(
         .get(&(actor_address, character_type, actor_index))
         .cloned()
     {
-        return changed_identity_event(actor_address, identity, character_type, actor_index);
-    }
-
-    if let Some(identity) = read_actor_identity(actor) {
-        let previous =
-            cache_actor_identity(actor_address, character_type, actor_index, identity.clone());
-        if previous.as_ref() != Some(&identity) {
-            info!(
-                "Player actor matched directly: actor={actor_address:#x}, actor_index={actor_index}, type={character_type:#010x}, party={}, snapshot_offset={:#x}, name={}",
-                identity.party_index,
-                SNAPSHOT_OFFSET.get().unwrap_or(ACTOR_IDENTITY_SNAPSHOT_OFFSET),
-                identity.display_name.to_string_lossy()
-            );
-        }
-
         return changed_identity_event(actor_address, identity, character_type, actor_index);
     }
 
@@ -1171,6 +1182,27 @@ mod tests {
             identity_events_for_actor(actor_ptr, character_type, 7).len(),
             1
         );
+
+        reset_battle_identity_state();
+    }
+
+    #[test]
+    fn an_actor_reused_for_another_member_as_the_same_character_is_that_member() {
+        reset_battle_identity_state();
+        let siegfried = 0x94E2514E;
+        // The AI supporter's Siegfried in slot 1, as actor 1.
+        let (mut actor, _ai) = actor_with_identity("Party 2", 1);
+        let actor_ptr = actor.as_ptr().cast::<usize>();
+        assert_eq!(identity_events_for_actor(actor_ptr, siegfried, 1).len(), 1);
+        // Next area: the same object, character and index now hold the supporter in slot 3.
+        let (other, _supporter) = actor_with_identity("Supporter", 3);
+        let pointer = ACTOR_IDENTITY_SNAPSHOT_OFFSET..ACTOR_IDENTITY_SNAPSHOT_OFFSET + 8;
+        actor[pointer.clone()].copy_from_slice(&other[pointer]);
+
+        let events = identity_events_for_actor(actor_ptr, siegfried, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].party_index, 3);
+        assert_eq!(events[0].display_name.to_str().unwrap(), "Supporter");
 
         reset_battle_identity_state();
     }
