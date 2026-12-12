@@ -4,9 +4,9 @@
 //! (w = 1), the hit point at +0xB0 (w = 1) and the vector between them at +0x80 (w = 0). Found by
 //! comparing hits: hit - attacker equals that vector. The hit point is kept relative to the
 //! target: in its own frame (right, up, forward) when its facing can be read, so it follows the
-//! target as it moves and turns. Enemies keep their feet at `+0x30` and a horizontal forward
-//! vector at `+0x370` (with the matching yaw in radians, minus pi, at `+0x360`; game 2.0.2,
-//! found on Ewiyar from two exports before and after it turned).
+//! target as it moves and turns. Enemies keep their feet at `+0x30`; their facing comes from
+//! their model's rotation (see `model`). The vector at `+0x370` used before is not the body's
+//! facing (in game 2.1.1 it often points up or down).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -16,7 +16,7 @@ use super::read_process_value;
 
 const HIT_POINT_OFFSET: usize = 0xB0;
 const ACTOR_POSITION: usize = 0x30;
-const ACTOR_FORWARD: usize = 0x370;
+const MODEL_ROTATION: usize = 0x110;
 const MAX_HITS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
@@ -120,10 +120,23 @@ pub fn forward(instance: usize) -> Option<[f32; 3]> {
     facing(instance).map(|frame| frame.forward)
 }
 
+/// An actor's model (`ModelImpl`): `*(*(actor + 0x28) + 8)`, as the behaviour-tree rotation
+/// actions reach it (game 2.1.1, `ResetRotateAction` at 0x140DD50A0, `SetRotAction` at
+/// 0x140DD6670). It keeps the actor's transform as vec4s: position at `+0x100`, rotation as
+/// Euler angles in radians at `+0x110` (read and written through its vfuncs 0x150 / 0x148),
+/// scale at `+0x120`.
+fn model(instance: usize) -> Option<usize> {
+    let holder = read_process_value::<usize>((instance + 0x28) as *const usize)?;
+    let model = read_process_value::<usize>((holder + 8) as *const usize)?;
+    (super::rtti::class_name(model).as_deref() == Some("ModelImpl")).then_some(model)
+}
+
+/// The facing from the model's yaw (rotation about y): models face +z, turned by the yaw.
 fn facing(instance: usize) -> Option<Frame> {
-    let v = read_process_value::<[f32; 3]>((instance + ACTOR_FORWARD) as *const [f32; 3])?;
-    v.iter().all(|x| x.is_finite()).then_some(())?;
-    Frame::from_forward(v)
+    let rotation = read_process_value::<[f32; 3]>((model(instance)? + MODEL_ROTATION) as *const _)?;
+    let yaw = rotation[1];
+    yaw.is_finite().then_some(())?;
+    Frame::from_forward([yaw.sin(), 0.0, yaw.cos()])
 }
 
 fn feet(instance: usize) -> Option<[f32; 3]> {

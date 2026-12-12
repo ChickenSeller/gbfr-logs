@@ -1,7 +1,7 @@
 //! Experimental debug view: marks enemies (every damageable one, hit or not) and party members
 //! in the 3D scene, with enemy hurtboxes and recent hit points.
 //!
-//! The game camera is the static `cCameraGame` at RVA 0x7C24860 (game 2.0.2): eye at +0x10,
+//! The game camera is the static `cCameraGame` (RVA 0x7C24860 in game 2.0.2): eye at +0x10,
 //! look-at target at +0x20, up vector at +0x30 and the vertical field of view (radians) at
 //! +0x178. Actors keep their feet position at +0x30. No matrices are read: the view basis is
 //! built from eye/target/up and points are projected with the field of view and the screen's
@@ -13,7 +13,9 @@ use protocol::OverlayState;
 use crate::hooks::hurtboxes::Shape;
 use crate::hooks::read_value;
 
-const CAMERA_RVA: usize = 0x7C2_4860;
+/// The static cCameraGame: game 2.0.2, then 2.1.1 (set up in 0x1402209A0).
+const CAMERA_RVAS: [usize; 2] = [0x7C2_4860, 0x7D2_9500];
+const CAMERA_CLASS: &str = "cCameraGame";
 const CAMERA_EYE: usize = 0x10;
 const CAMERA_TARGET: usize = 0x20;
 const CAMERA_UP: usize = 0x30;
@@ -24,6 +26,8 @@ const MARKER_HEIGHT: f32 = 2.0;
 const NEAR: f32 = 0.1;
 
 const ENEMY_COLOR: ImColor32 = ImColor32::from_rgba(255, 90, 80, 230);
+/// Defeated enemies, for the short while their markers stay.
+const DEFEATED_COLOR: ImColor32 = ImColor32::from_rgba(150, 150, 150, 200);
 const PARTY_COLOR: ImColor32 = ImColor32::from_rgba(90, 200, 255, 230);
 const SHADOW_COLOR: ImColor32 = ImColor32::from_rgba(0, 0, 0, 200);
 const FACING_COLOR: ImColor32 = ImColor32::from_rgba(255, 220, 60, 230);
@@ -46,7 +50,10 @@ const OBJECT_COLOR: ImColor32 = ImColor32::from_rgba(255, 170, 60, 210);
 /// Segments per full circle of a wireframe.
 const RING_SEGMENTS: usize = 24;
 /// Length of an enemy's facing arrow, in world units.
-const FACING_LENGTH: f32 = 5.0;
+const FACING_LENGTH: f32 = 2.5;
+/// The arrowhead's length and half width, in world units.
+const FACING_HEAD_LENGTH: f32 = 0.45;
+const FACING_HEAD_WIDTH: f32 = 0.2;
 /// How long a hit point stays on screen, fading out.
 const HIT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3);
 const HIT_RADIUS: f32 = 4.0;
@@ -79,96 +86,43 @@ fn normalize(v: Vec3) -> Option<Vec3> {
 static CAMERA: crate::hooks::discover::Found =
     crate::hooks::discover::Found::new(std::time::Duration::from_secs(10));
 
-/// The eye, target and field of view of a camera block, if they look like a live camera's.
-fn camera_view(block: &[u8]) -> Option<(Vec3, Vec3)> {
-    let f = |offset: usize| -> Option<f32> {
-        Some(f32::from_le_bytes(
-            block.get(offset..offset + 4)?.try_into().ok()?,
-        ))
-    };
-    let vec3 =
-        |offset: usize| -> Option<Vec3> { Some([f(offset)?, f(offset + 4)?, f(offset + 8)?]) };
-    let (eye, target, up, fov) = (
-        vec3(CAMERA_EYE)?,
-        vec3(CAMERA_TARGET)?,
-        vec3(CAMERA_UP)?,
-        f(CAMERA_FOV)?,
-    );
-    let sane = |v: Vec3| v.iter().all(|x| x.is_finite() && x.abs() < 100_000.0);
-    let length = |v: Vec3| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (sane(eye)
-        && sane(target)
-        && sane(up)
-        && (0.9..1.1).contains(&length(up))
-        && (0.5..100.0).contains(&length(sub(target, eye)))
-        && (0.2..2.5).contains(&fov))
-    .then_some((eye, target))
-}
-
-/// Where the game's camera is: at the known RVA, or where it was found after a game update moved
-/// it (2.1.1 did): a camera block aimed at a player.
+/// Where the game's camera is: the static `cCameraGame`, at a known RVA or, after a game update
+/// moved it, wherever an object of that class is found in the game's data. Told apart by its
+/// class (other statics, such as actors, hold eye-and-target-like vectors too).
 fn camera_address(game_base: usize) -> Option<usize> {
+    let is_game_camera =
+        |address: usize| crate::hooks::rtti::class_name(address).as_deref() == Some(CAMERA_CLASS);
     if let Some(found) = CAMERA.get() {
         return Some(found);
     }
-    let read_block = |address: usize| {
-        crate::hooks::read_value::<[u8; CAMERA_FOV + 4]>(address as *const [u8; CAMERA_FOV + 4])
-    };
-    let known = game_base + CAMERA_RVA;
-    if read_block(known).is_some_and(|block| camera_view(&block).is_some()) {
+    if let Some(known) = CAMERA_RVAS
+        .iter()
+        .map(|rva| game_base + rva)
+        .find(|address| is_game_camera(*address))
+    {
         CAMERA.set(known);
         return Some(known);
     }
     CAMERA.get_or_search(|| {
-        let players: Vec<Vec3> = crate::hooks::hurtboxes::actors()
-            .into_iter()
-            .filter(|actor| actor.player)
-            .filter_map(|actor| read_vec3(actor.instance + ACTOR_POSITION))
-            .collect();
-        if players.is_empty() {
-            return None;
-        }
         let started = std::time::Instant::now();
-        let distance = |target: Vec3| {
-            players
-                .iter()
-                .map(|player| {
-                    let d = sub(target, *player);
-                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-                })
-                .fold(f32::MAX, f32::min)
-        };
-        let mut found: Vec<(usize, f32)> =
-            crate::hooks::discover::find_windows(game_base, 16, CAMERA_FOV + 4, |_, block| {
-                camera_view(block).is_some_and(|(_, target)| distance(target) < 10.0)
-            })
-            .into_iter()
-            .filter_map(|address| {
-                let (_, target) = camera_view(&read_block(address)?)?;
-                Some((address, distance(target)))
-            })
-            .collect();
-        found.sort_by(|a, b| a.1.total_cmp(&b.1));
-        if found.is_empty() {
-            return None;
-        }
+        // The image is at most this large; a vtable lies inside it.
+        let image = game_base..game_base + 0x1000_0000;
+        let found = crate::hooks::discover::find_windows(game_base, 16, 8, |address, vtable| {
+            let vtable = usize::from_le_bytes(vtable.try_into().expect("8 bytes"));
+            image.contains(&vtable) && is_game_camera(address)
+        });
         log::info!(
             "Camera search ({} ms): {}",
             started.elapsed().as_millis(),
             found
                 .iter()
-                .take(8)
-                .map(|(address, d)| format!(
-                    "RVA {:#x} ({d:.1} from a player)",
-                    address - game_base
-                ))
+                .map(|address| format!("RVA {:#x}", address - game_base))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        found.first().map(|(address, _)| *address)
+        found.first().copied()
     })
 }
-
 fn read_vec3(address: usize) -> Option<Vec3> {
     let v = [
         read_value::<f32>(address as *const f32)?,
@@ -250,6 +204,35 @@ impl Camera {
             self.origin[0] + (x + 1.0) * 0.5 * self.screen[0],
             self.origin[1] + (1.0 - y) * 0.5 * self.screen[1],
         ])
+    }
+}
+
+/// An arrow from `feet` along `ahead` (unit, horizontal) on the ground plane, its head drawn in
+/// the world so it shrinks and turns with the view like the shaft.
+fn draw_arrow(draw: &DrawListMut, camera: &Camera, feet: Vec3, ahead: Vec3, color: ImColor32) {
+    let lift = 0.5;
+    let side = [-ahead[2], 0.0, ahead[0]];
+    let at = |along: f32, across: f32| {
+        [
+            feet[0] + ahead[0] * along + side[0] * across,
+            feet[1] + lift,
+            feet[2] + ahead[2] * along + side[2] * across,
+        ]
+    };
+    let neck = FACING_LENGTH - FACING_HEAD_LENGTH;
+    if let (Some(from), Some(neck_point), Some(tip), Some(left), Some(right)) = (
+        camera.project(at(0.0, 0.0)),
+        camera.project(at(neck, 0.0)),
+        camera.project(at(FACING_LENGTH, 0.0)),
+        camera.project(at(neck, FACING_HEAD_WIDTH)),
+        camera.project(at(neck, -FACING_HEAD_WIDTH)),
+    ) {
+        draw.add_line(from, neck_point, color)
+            .thickness(1.5)
+            .build();
+        draw.add_triangle(tip, left, right, color)
+            .filled(true)
+            .build();
     }
 }
 
@@ -386,6 +369,7 @@ pub fn render(
                     .map(|e| e.name.clone())
             })
             .unwrap_or_else(|| actor.class.clone());
+        let defeated = is_defeated(instance);
         let label = match hp_percent(instance) {
             Some(percent) => format!("{name} {percent:.0}%"),
             None => name,
@@ -394,7 +378,9 @@ pub fn render(
             .into_iter()
             .filter(|h| show.hurtboxes && h.shape.is_body_sized())
         {
-            let color = if hurtbox.enabled {
+            let color = if defeated {
+                DEFEATED_COLOR
+            } else if hurtbox.enabled {
                 HURTBOX_COLOR
             } else {
                 HURTBOX_OFF_COLOR
@@ -402,27 +388,31 @@ pub fn render(
             draw_shape(&draw, &camera, &hurtbox.shape, color);
         }
         if show.enemies {
-            mark(instance, &label, ENEMY_COLOR);
+            mark(
+                instance,
+                &label,
+                if defeated {
+                    DEFEATED_COLOR
+                } else {
+                    ENEMY_COLOR
+                },
+            );
         }
         // The facing the hit points turn with, to check it against the body.
         if !show.facing {
             continue;
         }
-        if let (Some(feet), Some(forward)) = (
+        // Where the model faces (its yaw), the frame the hit points turn with.
+        if let (Some(feet), Some(ahead)) = (
             read_vec3(instance + ACTOR_POSITION),
             crate::hooks::hits::forward(instance),
         ) {
-            let lift = 0.5;
-            let from = [feet[0], feet[1] + lift, feet[2]];
-            let to = [
-                feet[0] + forward[0] * FACING_LENGTH,
-                feet[1] + lift,
-                feet[2] + forward[2] * FACING_LENGTH,
-            ];
-            if let (Some(a), Some(b)) = (camera.project(from), camera.project(to)) {
-                draw.add_line(a, b, FACING_COLOR).thickness(3.0).build();
-                draw.add_circle(b, 5.0, FACING_COLOR).filled(true).build();
-            }
+            let color = if defeated {
+                DEFEATED_COLOR
+            } else {
+                FACING_COLOR
+            };
+            draw_arrow(&draw, &camera, feet, ahead, color);
         }
     }
     for &(actor_index, instance) in party.iter().filter(|_| show.party) {
@@ -514,6 +504,7 @@ pub fn render(
         let color = match character.kind {
             Kind::Player => PARTY_COLOR,
             Kind::Npc => NPC_COLOR,
+            Kind::Enemy if is_defeated(instance) => DEFEATED_COLOR,
             Kind::Enemy => ENEMY_COLOR,
             Kind::Object => OBJECT_COLOR,
             Kind::Item => ITEM_COLOR,
@@ -666,6 +657,11 @@ fn terrain_visibility(camera: &Camera, triangle: &crate::hooks::terrain::Triangl
 }
 
 /// Actor HP (i64 at +0x160, max at +0x168) as a percentage.
+/// Whether an enemy's HP is down to 0.
+fn is_defeated(instance: usize) -> bool {
+    hp_percent(instance).is_some_and(|percent| percent <= 0.0)
+}
+
 fn hp_percent(instance: usize) -> Option<f64> {
     let hp = read_value::<i64>((instance + 0x160) as *const i64)?;
     let max = read_value::<i64>((instance + 0x168) as *const i64)?;
