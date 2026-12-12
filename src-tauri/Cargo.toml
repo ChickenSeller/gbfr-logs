@@ -1,6 +1,6 @@
 [package]
 name = "gbfr-logs"
-version = "1.8.7"
+version = "1.8.8"
 description = "GBFR Logs Kaguya Edition"
 authors = ["ChickenSeller"]
 edition = "2021"
