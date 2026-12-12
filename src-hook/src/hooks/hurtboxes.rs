@@ -126,10 +126,111 @@ pub fn parse(record: &[u8]) -> Option<Hurtbox> {
 
 /// Every live `ExDamage` registers itself in a global vector (begin, end) at this RVA (game
 /// 2.0.2; pushed in 0x141FBAC10, removed in 0x141FBB1F0), so damageable actors can be found
-/// before anyone hits them.
+/// before anyone hits them. Game updates move it (2.1.1 did): then it is searched for.
 const REGISTRY_RVA: usize = 0x736_A9F8;
 const MAX_ACTORS: usize = 1024;
+static REGISTRY: super::discover::Found =
+    super::discover::Found::new(std::time::Duration::from_secs(10));
 
+/// The `ExDamage` sub-object at `ex_damage`, as the actor it belongs to, if it is one.
+fn actor_of(ex_damage: usize) -> Option<usize> {
+    let instance = super::rtti::complete_object(ex_damage)?;
+    // The derived class must place ExDamage exactly there, or this is not an actor.
+    (super::rtti::base_offset(instance, EX_DAMAGE) == Some(ex_damage - instance))
+        .then_some(instance)
+}
+
+/// The (begin, end) of the vector at `registry`, if it holds a plausible number of pointers.
+fn bounds(registry: usize) -> Option<(usize, usize)> {
+    let begin = read_process_value::<usize>(registry as *const usize)?;
+    let end = read_process_value::<usize>((registry + 8) as *const usize)?;
+    (begin != 0 && end >= begin && (end - begin) % 8 == 0 && (end - begin) / 8 <= MAX_ACTORS)
+        .then_some((begin, end))
+}
+
+/// What the vector at `registry` holds if every entry is an actor's `ExDamage`, at least one of
+/// them a player's: (actors, enemies).
+fn registry_actors(registry: usize) -> Option<(usize, usize)> {
+    let (begin, end) = bounds(registry)?;
+    let count = (end - begin) / 8;
+    let (mut players, mut enemies) = (0, 0);
+    for index in 0..count {
+        let ex_damage = read_process_value::<usize>((begin + index * 8) as *const usize)?;
+        let instance = actor_of(ex_damage)?;
+        players += usize::from(super::rtti::has_base(instance, "ExPlDamage"));
+        enemies += usize::from(super::rtti::has_base(instance, "ExEmDamage"));
+    }
+    (players > 0).then_some((count, enemies))
+}
+
+/// The best vector found by the last search while none listed an enemy too (in town only the
+/// players can take damage, and the game keeps other vectors of them): used until a search
+/// during a fight settles it.
+static PROVISIONAL: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+/// Where the registry is: at the known RVA, or where it was found after a game update moved it.
+fn registry(base: usize) -> Option<usize> {
+    if let Some(found) = REGISTRY.get() {
+        return Some(found);
+    }
+    let known = base + REGISTRY_RVA;
+    if registry_actors(known).is_some() {
+        REGISTRY.set(known);
+        return Some(known);
+    }
+    // An empty vector there is the registry outside a fight, on the version it was found for.
+    if bounds(known).is_some_and(|(begin, end)| begin == end) {
+        return Some(known);
+    }
+    let found = REGISTRY.get_or_search(|| {
+        let started = std::time::Instant::now();
+        let mut candidates: Vec<(usize, (usize, usize))> = super::discover::find_pairs(
+            base,
+            |begin, end| {
+                super::discover::is_pointer(begin)
+                    && end > begin
+                    && (end - begin) % 8 == 0
+                    && (end - begin) / 8 <= MAX_ACTORS
+            },
+            |address| registry_actors(address).is_some(),
+        )
+        .into_iter()
+        .filter_map(|address| Some((address, registry_actors(address)?)))
+        .collect();
+        // Other vectors list some of the same actors; the registry lists them all, enemies too.
+        candidates.sort_by_key(|(_, (count, enemies))| std::cmp::Reverse((*enemies > 0, *count)));
+        let summary = candidates
+            .iter()
+            .map(|(address, (count, enemies))| {
+                format!(
+                    "RVA {:#x} ({count} actors, {enemies} enemies)",
+                    address - base
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        // The same answer every 10 seconds is only worth a line once.
+        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != summary {
+            log::info!(
+                "Damageable actor registry search ({} ms): {}",
+                started.elapsed().as_millis(),
+                if summary.is_empty() {
+                    "nothing found"
+                } else {
+                    &summary
+                }
+            );
+            *last = summary;
+        }
+        let best = candidates.first().copied();
+        *PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()) = best.map(|(address, _)| address);
+        best.filter(|(_, (_, enemies))| *enemies > 0)
+            .map(|(address, _)| address)
+    });
+    found.or_else(|| *PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()))
+}
 #[derive(Clone, Debug)]
 pub struct DamageableActor {
     pub instance: usize,
@@ -144,29 +245,18 @@ pub fn actors() -> Vec<DamageableActor> {
     let Some(base) = super::rtti::game_base() else {
         return Vec::new();
     };
-    let registry = base + REGISTRY_RVA;
-    let (Some(begin), Some(end)) = (
-        read_process_value::<usize>(registry as *const usize),
-        read_process_value::<usize>((registry + 8) as *const usize),
-    ) else {
+    let Some((begin, end)) = registry(base).and_then(bounds) else {
         return Vec::new();
     };
-    if begin == 0 || end < begin || (end - begin) % 8 != 0 || (end - begin) / 8 > MAX_ACTORS {
-        return Vec::new();
-    }
     let mut actors: Vec<DamageableActor> = Vec::new();
     for index in 0..(end - begin) / 8 {
         let Some(ex_damage) = read_process_value::<usize>((begin + index * 8) as *const usize)
         else {
             continue;
         };
-        let Some(instance) = super::rtti::complete_object(ex_damage) else {
+        let Some(instance) = actor_of(ex_damage) else {
             continue;
         };
-        // The derived class must place ExDamage exactly there, or this is not an actor.
-        if super::rtti::base_offset(instance, EX_DAMAGE) != Some(ex_damage - instance) {
-            continue;
-        }
         if actors.iter().any(|actor| actor.instance == instance) {
             continue;
         }

@@ -76,6 +76,99 @@ fn normalize(v: Vec3) -> Option<Vec3> {
     (length > 1.0e-6 && length.is_finite()).then(|| [v[0] / length, v[1] / length, v[2] / length])
 }
 
+static CAMERA: crate::hooks::discover::Found =
+    crate::hooks::discover::Found::new(std::time::Duration::from_secs(10));
+
+/// The eye, target and field of view of a camera block, if they look like a live camera's.
+fn camera_view(block: &[u8]) -> Option<(Vec3, Vec3)> {
+    let f = |offset: usize| -> Option<f32> {
+        Some(f32::from_le_bytes(
+            block.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let vec3 =
+        |offset: usize| -> Option<Vec3> { Some([f(offset)?, f(offset + 4)?, f(offset + 8)?]) };
+    let (eye, target, up, fov) = (
+        vec3(CAMERA_EYE)?,
+        vec3(CAMERA_TARGET)?,
+        vec3(CAMERA_UP)?,
+        f(CAMERA_FOV)?,
+    );
+    let sane = |v: Vec3| v.iter().all(|x| x.is_finite() && x.abs() < 100_000.0);
+    let length = |v: Vec3| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (sane(eye)
+        && sane(target)
+        && sane(up)
+        && (0.9..1.1).contains(&length(up))
+        && (0.5..100.0).contains(&length(sub(target, eye)))
+        && (0.2..2.5).contains(&fov))
+    .then_some((eye, target))
+}
+
+/// Where the game's camera is: at the known RVA, or where it was found after a game update moved
+/// it (2.1.1 did): a camera block aimed at a player.
+fn camera_address(game_base: usize) -> Option<usize> {
+    if let Some(found) = CAMERA.get() {
+        return Some(found);
+    }
+    let read_block = |address: usize| {
+        crate::hooks::read_value::<[u8; CAMERA_FOV + 4]>(address as *const [u8; CAMERA_FOV + 4])
+    };
+    let known = game_base + CAMERA_RVA;
+    if read_block(known).is_some_and(|block| camera_view(&block).is_some()) {
+        CAMERA.set(known);
+        return Some(known);
+    }
+    CAMERA.get_or_search(|| {
+        let players: Vec<Vec3> = crate::hooks::hurtboxes::actors()
+            .into_iter()
+            .filter(|actor| actor.player)
+            .filter_map(|actor| read_vec3(actor.instance + ACTOR_POSITION))
+            .collect();
+        if players.is_empty() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let distance = |target: Vec3| {
+            players
+                .iter()
+                .map(|player| {
+                    let d = sub(target, *player);
+                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                })
+                .fold(f32::MAX, f32::min)
+        };
+        let mut found: Vec<(usize, f32)> =
+            crate::hooks::discover::find_windows(game_base, 16, CAMERA_FOV + 4, |_, block| {
+                camera_view(block).is_some_and(|(_, target)| distance(target) < 10.0)
+            })
+            .into_iter()
+            .filter_map(|address| {
+                let (_, target) = camera_view(&read_block(address)?)?;
+                Some((address, distance(target)))
+            })
+            .collect();
+        found.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if found.is_empty() {
+            return None;
+        }
+        log::info!(
+            "Camera search ({} ms): {}",
+            started.elapsed().as_millis(),
+            found
+                .iter()
+                .take(8)
+                .map(|(address, d)| format!(
+                    "RVA {:#x} ({d:.1} from a player)",
+                    address - game_base
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        found.first().map(|(address, _)| *address)
+    })
+}
+
 fn read_vec3(address: usize) -> Option<Vec3> {
     let v = [
         read_value::<f32>(address as *const f32)?,
@@ -120,7 +213,7 @@ pub fn viewport(display: [f32; 2], fit_16_9: bool) -> ([f32; 2], [f32; 2]) {
 
 impl Camera {
     pub fn read(game_base: usize, (origin, screen): ([f32; 2], [f32; 2])) -> Option<Self> {
-        let camera = game_base + CAMERA_RVA;
+        let camera = camera_address(game_base)?;
         let eye = read_vec3(camera + CAMERA_EYE)?;
         let target = read_vec3(camera + CAMERA_TARGET)?;
         let up_hint = read_vec3(camera + CAMERA_UP)?;

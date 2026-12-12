@@ -37,6 +37,182 @@ const ACTOR_IDENTITY_SNAPSHOT_OFFSET: usize = 0x1AE90;
 /// share this key, so it must never be used to guess between multiple names.
 const ACTOR_PLAYER_KEY_OFFSET: usize = 0x1AB40;
 
+/// Where the identity snapshot pointer is in a player actor of the running game: game updates
+/// grow the player actor (2.1.1 did), moving it and everything after it. Searched for in the
+/// actor when the known offset holds no identity; the other actor offsets are taken to move by
+/// as much (checked by what they read).
+static SNAPSHOT_OFFSET: super::discover::Found =
+    super::discover::Found::new(std::time::Duration::from_secs(10));
+/// Where in a player actor the snapshot pointer is looked for.
+const SNAPSHOT_SEARCH: std::ops::Range<usize> = 0x8000..0x40000;
+
+/// The identity snapshot offset in `actor` (a player actor), once known.
+fn snapshot_offset(actor: *const u8) -> Option<usize> {
+    if let Some(offset) = SNAPSHOT_OFFSET.get() {
+        return Some(offset);
+    }
+    let identity_at = |offset: usize| {
+        let snapshot =
+            super::read_process_value::<*const u8>(actor.wrapping_add(offset).cast::<*const u8>())?;
+        read_player_identity(snapshot)
+    };
+    if identity_at(ACTOR_IDENTITY_SNAPSHOT_OFFSET).is_some() {
+        SNAPSHOT_OFFSET.set(ACTOR_IDENTITY_SNAPSHOT_OFFSET);
+        return Some(ACTOR_IDENTITY_SNAPSHOT_OFFSET);
+    }
+    SNAPSHOT_OFFSET.get_or_search(|| {
+        let mut candidates = Vec::new();
+        for page in SNAPSHOT_SEARCH.step_by(0x1000) {
+            let Some(bytes) = super::read_process_bytes(actor.wrapping_add(page), 0x1000) else {
+                break;
+            };
+            for (index, word) in bytes.chunks_exact(8).enumerate() {
+                let value = usize::from_le_bytes(word.try_into().expect("8 bytes"));
+                if !super::discover::is_pointer(value) {
+                    continue;
+                }
+                let offset = page + index * 8;
+                if let Some(identity) = read_player_identity(value as *const u8) {
+                    candidates.push((offset, identity));
+                }
+            }
+        }
+        info!(
+            "Identity snapshot search in player actor {:#x}: {}",
+            actor as usize,
+            if candidates.is_empty() {
+                "nothing found".to_string()
+            } else {
+                candidates
+                    .iter()
+                    .take(12)
+                    .map(|(offset, identity)| {
+                        format!(
+                            "{offset:#x} (party {}, {}, {})",
+                            identity.party_index,
+                            identity.display_name.to_string_lossy(),
+                            identity.character_name.to_string_lossy()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        // Several fields may point at the snapshot; the layout moves little, so the nearest.
+        candidates
+            .into_iter()
+            .map(|(offset, _)| offset)
+            .min_by_key(|offset| offset.abs_diff(ACTOR_IDENTITY_SNAPSHOT_OFFSET))
+    })
+}
+
+/// A 2.0.2 player actor offset at or past the identity data (from 0x15000), moved as the
+/// snapshot pointer moved in the running game.
+fn shifted(offset: usize, snapshot_offset: usize) -> usize {
+    (offset as isize + snapshot_offset as isize - ACTOR_IDENTITY_SNAPSHOT_OFFSET as isize) as usize
+}
+
+/// How far a 2.0.2 loadout offset moved in the running game, found by what is there: the fields
+/// before the snapshot did not all move as far as it (2.1.1: stats +0x380, snapshot +0x3C0).
+/// Tries every shift from none to the snapshot's (and a little past), nearest the snapshot's
+/// first, keeping the first that `looks_right` accepts. Cached per field once accepted.
+fn loadout_shift(
+    cache: &super::discover::Found,
+    actor: *const u8,
+    snapshot_offset: usize,
+    looks_right: impl Fn(*const u8, isize) -> bool,
+) -> Option<isize> {
+    let snapshot_shift = snapshot_offset as isize - ACTOR_IDENTITY_SNAPSHOT_OFFSET as isize;
+    if snapshot_shift == 0 {
+        return Some(0);
+    }
+    // Stored as the shift plus a bias, as `Found` keeps unsigned values.
+    const BIAS: isize = 0x10_0000;
+    cache
+        .get_or_search(|| {
+            let limit = snapshot_shift.abs() + 0x40;
+            let mut shifts: Vec<isize> = (-limit..=limit).step_by(8).collect();
+            shifts.sort_by_key(|shift| (shift - snapshot_shift).abs());
+            shifts
+                .into_iter()
+                .find(|shift| looks_right(actor, *shift))
+                .map(|shift| (shift + BIAS) as usize)
+        })
+        .map(|stored| stored as isize - BIAS)
+}
+
+static STATS_SHIFT: super::discover::Found =
+    super::discover::Found::new(std::time::Duration::from_secs(10));
+static OVERMASTERY_SHIFT: super::discover::Found =
+    super::discover::Found::new(std::time::Duration::from_secs(10));
+
+/// The shifts in use, once each time they change, so the constants can be updated from a log.
+fn log_loadout_shifts(snapshot_offset: usize, stats: isize, overmasteries: Option<isize>) {
+    if snapshot_offset == ACTOR_IDENTITY_SNAPSHOT_OFFSET {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<(usize, isize, Option<isize>)>> =
+        std::sync::Mutex::new(None);
+    let now = Some((snapshot_offset, stats, overmasteries));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != now {
+        info!(
+            "Player actor layout: snapshot {snapshot_offset:#x}, stats {:#x}, weapon {:#x}, overmasteries {}",
+            (ACTOR_STATS_OFFSET as isize + stats) as usize,
+            (ACTOR_WEAPON_OFFSET as isize + stats) as usize,
+            overmasteries.map_or("not found yet".to_string(), |shift| format!(
+                "{:#x}",
+                (ACTOR_OVERMASTERY_OFFSET as isize + shift) as usize
+            ))
+        );
+        *last = now;
+    }
+}
+
+fn at(actor: *const u8, offset: usize, shift: isize) -> *const u8 {
+    actor.wrapping_offset(offset as isize + shift)
+}
+
+/// Stats begin with the level, then HP and attack.
+fn stats_look_right(actor: *const u8, shift: isize) -> bool {
+    let stats = at(actor, ACTOR_STATS_OFFSET, shift);
+    matches!(
+        (read_u32(stats, 0), read_u32(stats, 4), read_u32(stats, 8)),
+        (Some(level), Some(hp), Some(attack))
+            if (1..=200).contains(&level)
+                && (100..100_000_000).contains(&hp)
+                && (100..100_000_000).contains(&attack)
+    )
+}
+
+/// Four `{id, flags, unknown, value}` entries, each empty or with one flag bit and a sane value,
+/// at least one of them set.
+fn overmasteries_look_right(actor: *const u8, shift: isize) -> bool {
+    let mut set = 0;
+    for index in 0..OVERMASTERY_COUNT {
+        let entry = at(
+            actor,
+            ACTOR_OVERMASTERY_OFFSET + index * OVERMASTERY_SIZE,
+            shift,
+        );
+        let (Some(id), Some(flags), Some(value)) = (
+            read_u32(entry, 0),
+            read_u32(entry, 4),
+            read_f32(entry, 0x0C),
+        ) else {
+            return false;
+        };
+        if id == 0 && flags == 0 {
+            continue;
+        }
+        if !flags.is_power_of_two() || flags > 0x1_0000 || !(0.0..100_000.0).contains(&value) {
+            return false;
+        }
+        set += 1;
+    }
+    set > 0
+}
+
 /// Unique game 2.0.2 prologue for the function that rebuilds the player
 /// identity snapshot. The hook only copies metadata from the record.
 const REFRESH_PLAYER_IDENTITY_SIG: &str =
@@ -116,8 +292,15 @@ impl IdentityStore {
 }
 
 static IDENTITIES: OnceLock<Mutex<IdentityStore>> = OnceLock::new();
-static ACTOR_KEYS: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
-static ACTOR_IDENTITIES: OnceLock<Mutex<HashMap<usize, StoredPlayerIdentity>>> = OnceLock::new();
+/// Player keys read from actors, keyed like `ACTOR_IDENTITIES` for the same reason.
+static ACTOR_KEYS: OnceLock<Mutex<HashMap<ActorIdentityKey, u32>>> = OnceLock::new();
+/// Identities read from actors, by (actor address, character type, actor index): the game
+/// reuses an actor object for another character when the party is recreated (in a new area one
+/// briefly held the player's Rackam and then Rosetta again), so an identity cached by address
+/// alone named Rosetta as the player and took the player's party slot.
+type ActorIdentityKey = (usize, u32, u32);
+static ACTOR_IDENTITIES: OnceLock<Mutex<HashMap<ActorIdentityKey, StoredPlayerIdentity>>> =
+    OnceLock::new();
 static EMITTED_ACTOR_IDENTITIES: OnceLock<Mutex<HashMap<usize, EmittedActorIdentity>>> =
     OnceLock::new();
 
@@ -128,7 +311,7 @@ pub(super) fn known_player_actor_addresses() -> Vec<usize> {
         .lock()
         .expect("actor identity cache lock poisoned")
         .keys()
-        .copied()
+        .map(|(address, _, _)| *address)
         .collect()
 }
 
@@ -391,22 +574,20 @@ pub fn identity_events_for_actor(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .expect("actor identity cache lock poisoned")
-        .get(&actor_address)
+        .get(&(actor_address, character_type, actor_index))
         .cloned()
     {
         return changed_identity_event(actor_address, identity, character_type, actor_index);
     }
 
     if let Some(identity) = read_actor_identity(actor) {
-        let previous = ACTOR_IDENTITIES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .expect("actor identity cache lock poisoned")
-            .insert(actor_address, identity.clone());
+        let previous =
+            cache_actor_identity(actor_address, character_type, actor_index, identity.clone());
         if previous.as_ref() != Some(&identity) {
             info!(
-                "Player actor matched directly: actor={actor_address:#x}, actor_index={actor_index}, type={character_type:#010x}, party={}, snapshot_offset={ACTOR_IDENTITY_SNAPSHOT_OFFSET:#x}, name={}",
+                "Player actor matched directly: actor={actor_address:#x}, actor_index={actor_index}, type={character_type:#010x}, party={}, snapshot_offset={:#x}, name={}",
                 identity.party_index,
+                SNAPSHOT_OFFSET.get().unwrap_or(ACTOR_IDENTITY_SNAPSHOT_OFFSET),
                 identity.display_name.to_string_lossy()
             );
         }
@@ -418,7 +599,7 @@ pub fn identity_events_for_actor(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .expect("actor identity map lock poisoned")
-        .get(&actor_address)
+        .get(&(actor_address, character_type, actor_index))
         .copied();
 
     let player_key = if let Some(player_key) = cached_key {
@@ -432,7 +613,7 @@ pub fn identity_events_for_actor(
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .expect("actor identity map lock poisoned")
-            .insert(actor_address, player_key);
+            .insert((actor_address, character_type, actor_index), player_key);
 
         player_key
     };
@@ -475,13 +656,28 @@ pub fn identity_events_for_actor(
         identity.display_name.to_string_lossy()
     );
 
-    ACTOR_IDENTITIES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("actor identity cache lock poisoned")
-        .insert(actor_address, identity.clone());
+    cache_actor_identity(actor_address, character_type, actor_index, identity.clone());
 
     changed_identity_event(actor_address, identity, character_type, actor_index)
+}
+
+/// Caches an actor's identity under what the actor is now, dropping what it was before. Returns
+/// the identity cached for it as that same character and index, if any.
+fn cache_actor_identity(
+    actor_address: usize,
+    character_type: u32,
+    actor_index: u32,
+    identity: StoredPlayerIdentity,
+) -> Option<StoredPlayerIdentity> {
+    let key = (actor_address, character_type, actor_index);
+    let mut cache = ACTOR_IDENTITIES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("actor identity cache lock poisoned");
+    let previous = cache.remove(&key);
+    cache.retain(|(address, _, _), _| *address != actor_address);
+    cache.insert(key, identity);
+    previous
 }
 
 fn changed_identity_event(
@@ -524,12 +720,14 @@ fn identity_event(
 }
 
 fn read_actor_player_key(actor: *const usize) -> Option<u32> {
-    super::read_process_value::<u32>(
-        actor
-            .wrapping_byte_add(ACTOR_PLAYER_KEY_OFFSET)
-            .cast::<u32>(),
-    )
-    .filter(|player_key| *player_key != 0 && *player_key != INVALID_PLAYER_KEY)
+    let offset = shifted(
+        ACTOR_PLAYER_KEY_OFFSET,
+        SNAPSHOT_OFFSET
+            .get()
+            .unwrap_or(ACTOR_IDENTITY_SNAPSHOT_OFFSET),
+    );
+    super::read_process_value::<u32>(actor.wrapping_byte_add(offset).cast::<u32>())
+        .filter(|player_key| *player_key != 0 && *player_key != INVALID_PLAYER_KEY)
 }
 
 /// Where a game 2.0.2 player actor keeps its loadout, found by searching dumps of four party
@@ -583,22 +781,47 @@ pub fn load_event_for_actor(
     identity: &PlayerIdentityEvent,
 ) -> Option<protocol::PlayerLoadEvent> {
     let actor = actor as *const u8;
+    let snapshot_offset = snapshot_offset(actor)?;
     let snapshot = super::read_process_value::<*const u8>(
-        actor
-            .wrapping_add(ACTOR_IDENTITY_SNAPSHOT_OFFSET)
-            .cast::<*const u8>(),
+        actor.wrapping_add(snapshot_offset).cast::<*const u8>(),
     )?;
     if snapshot.is_null() {
         return None;
     }
-    let stats = actor.wrapping_add(ACTOR_STATS_OFFSET);
-    let weapon = actor.wrapping_add(ACTOR_WEAPON_OFFSET);
+    // The weapon follows the stats (0x50 on), so it moves with them.
+    let Some(stats_shift) = loadout_shift(&STATS_SHIFT, actor, snapshot_offset, stats_look_right)
+    else {
+        log_unreadable_loadout(actor, snapshot_offset, 0, 0);
+        return None;
+    };
+    let stats = at(actor, ACTOR_STATS_OFFSET, stats_shift);
+    let weapon = at(actor, ACTOR_WEAPON_OFFSET, stats_shift);
     let weapon_id = read_u32(weapon, 0x04)?;
     let level = read_u32(stats, 0x00)?;
     // A loadout that is not there yet (loading) reads as zeros or the invalid hash.
     if weapon_id == 0 || weapon_id == INVALID_PLAYER_KEY || level == 0 || level > 200 {
+        if snapshot_offset != ACTOR_IDENTITY_SNAPSHOT_OFFSET {
+            log_unreadable_loadout(actor, snapshot_offset, level, weapon_id);
+        }
         return None;
     }
+    // Members without overmasteries leave nothing to recognise; then as far as the stats moved.
+    let overmastery_shift = loadout_shift(
+        &OVERMASTERY_SHIFT,
+        actor,
+        snapshot_offset,
+        overmasteries_look_right,
+    )
+    .unwrap_or(stats_shift);
+    let overmastery_offset = (ACTOR_OVERMASTERY_OFFSET as isize + overmastery_shift) as usize;
+    log_loadout_shifts(
+        snapshot_offset,
+        stats_shift,
+        OVERMASTERY_SHIFT
+            .get()
+            .is_some()
+            .then_some(overmastery_shift),
+    );
     Some(protocol::PlayerLoadEvent {
         sigils: read_sigils(snapshot)?,
         character_name: identity.character_name.clone(),
@@ -626,8 +849,7 @@ pub fn load_event_for_actor(
         overmastery_info: protocol::OvermasteryInfo {
             overmasteries: (0..OVERMASTERY_COUNT)
                 .map(|index| {
-                    let entry =
-                        actor.wrapping_add(ACTOR_OVERMASTERY_OFFSET + index * OVERMASTERY_SIZE);
+                    let entry = actor.wrapping_add(overmastery_offset + index * OVERMASTERY_SIZE);
                     Some(protocol::Overmastery {
                         id: read_u32(entry, 0x00)?,
                         flags: read_u32(entry, 0x04)?,
@@ -647,11 +869,50 @@ pub fn load_event_for_actor(
     })
 }
 
+/// Once per game run: the shifted loadout offsets read nothing like a loadout, so where it is
+/// now needs finding (the level and weapon id read, and where a level-like value sits).
+fn log_unreadable_loadout(actor: *const u8, snapshot_offset: usize, level: u32, weapon_id: u32) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // Stats begin with the level (1-100) and then HP and attack, both far larger.
+    let mut levels = Vec::new();
+    for page in (0x10000..snapshot_offset).step_by(0x1000) {
+        let Some(bytes) = super::read_process_bytes(actor.wrapping_add(page), 0x1000) else {
+            break;
+        };
+        for (index, row) in bytes
+            .chunks_exact(4)
+            .collect::<Vec<_>>()
+            .windows(3)
+            .enumerate()
+        {
+            let value = |i: usize| u32::from_le_bytes(row[i].try_into().expect("4 bytes"));
+            if (1..=100).contains(&value(0))
+                && (1_000..10_000_000).contains(&value(1))
+                && (1_000..10_000_000).contains(&value(2))
+            {
+                levels.push(format!(
+                    "{:#x}: {} {} {}",
+                    page + index * 4,
+                    value(0),
+                    value(1),
+                    value(2)
+                ));
+            }
+        }
+    }
+    info!(
+        "Loadout not readable at the shifted offsets (snapshot at {snapshot_offset:#x}, level {level}, weapon {weapon_id:#010x}); stats-like rows: {}",
+        levels.into_iter().take(16).collect::<Vec<_>>().join("; ")
+    );
+}
+
 fn read_actor_identity(actor: *const usize) -> Option<StoredPlayerIdentity> {
+    let offset = snapshot_offset(actor.cast())?;
     let snapshot = super::read_process_value::<*const u8>(
-        actor
-            .wrapping_byte_add(ACTOR_IDENTITY_SNAPSHOT_OFFSET)
-            .cast::<*const u8>(),
+        actor.wrapping_byte_add(offset).cast::<*const u8>(),
     )?;
     let mut identity = read_player_identity(snapshot)?;
     if !should_cache_identity(&identity) {
@@ -739,6 +1000,30 @@ mod tests {
             party_index,
             is_online,
         }
+    }
+
+    #[test]
+    fn an_actor_reused_for_another_character_is_not_its_old_identity() {
+        const ADDRESS: usize = 0x4374_02E0_0000;
+        const RACKAM: u32 = 0xF8D7_3D33;
+        const ROSETTA: u32 = 0xA9D6_569E;
+        // In a new area the actor briefly held the player's Rackam...
+        super::cache_actor_identity(ADDRESS, RACKAM, 2, identity("LLK", 0, false));
+        let cached = |character_type, index| {
+            super::ACTOR_IDENTITIES
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get(&(ADDRESS, character_type, index))
+                .cloned()
+        };
+        assert!(cached(RACKAM, 2).is_some());
+        // ...then Rosetta again: the player's identity is not hers, and Rackam's entry is gone.
+        assert_eq!(cached(ROSETTA, 2), None);
+        super::cache_actor_identity(ADDRESS, ROSETTA, 2, identity("", 2, false));
+        assert_eq!(cached(RACKAM, 2), None);
+        assert_eq!(cached(ROSETTA, 2).unwrap().party_index, 2);
     }
 
     fn write_inline_vbuffer(buffer: &mut [u8], offset: usize, value: &str) {

@@ -31,12 +31,79 @@ pub struct CollisionFile {
     pub length: usize,
 }
 
+static MAP: super::discover::Found =
+    super::discover::Found::new(std::time::Duration::from_secs(30));
+
+/// How many collision files the map whose list head is at `head` holds, if it is that map: its
+/// list goes round back to the sentinel and at least one value holds a `COL2` file.
+fn collision_files(head: usize) -> Option<usize> {
+    let sentinel = read_process_value::<usize>(head as *const usize)?;
+    if !super::discover::is_pointer(sentinel) {
+        return None;
+    }
+    let mut node = read_process_value::<usize>(sentinel as *const usize)?;
+    let (mut nodes, mut files) = (0, 0);
+    while node != sentinel {
+        let [next, _prev, _key, value] =
+            read_process_value::<[usize; 4]>(node as *const [usize; 4])?;
+        nodes += 1;
+        if nodes > MAX_FILES {
+            return None;
+        }
+        let data = read_process_value::<usize>((value + DATA) as *const usize).unwrap_or(0);
+        if read_process_value::<[u8; 4]>(data as *const [u8; 4]) == Some(*b"COL2") {
+            files += 1;
+        }
+        node = next;
+    }
+    (files > 0).then_some(files)
+}
+
+/// Where the map's list head is: at the known RVA, or where it was found after a game update
+/// moved it (2.1.1 did). Found only while some collision is loaded.
+fn map(base: usize) -> Option<usize> {
+    if let Some(found) = MAP.get() {
+        return Some(found);
+    }
+    let known = base + MAP_RVA;
+    if collision_files(known).is_some() {
+        MAP.set(known);
+        return Some(known);
+    }
+    MAP.get_or_search(|| {
+        let started = std::time::Instant::now();
+        let found: Vec<usize> = super::discover::find_pairs(
+            base,
+            |sentinel, size| {
+                super::discover::is_pointer(sentinel) && (1..=MAX_FILES).contains(&size)
+            },
+            |address| collision_files(address).is_some(),
+        );
+        // Searched again every 30 s until found; only a find is worth a line.
+        if found.is_empty() {
+            return None;
+        }
+        log::info!(
+            "Collision map search ({} ms): {}",
+            started.elapsed().as_millis(),
+            found
+                .iter()
+                .map(|address| format!("RVA {:#x}", address - base))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        found.first().copied()
+    })
+}
+
 /// Every collision file currently loaded.
 pub fn loaded_files() -> Vec<CollisionFile> {
     let Some(base) = super::rtti::game_base() else {
         return Vec::new();
     };
-    let Some(sentinel) = read_process_value::<usize>((base + MAP_RVA) as *const usize) else {
+    let Some(sentinel) =
+        map(base).and_then(|head| read_process_value::<usize>(head as *const usize))
+    else {
         return Vec::new();
     };
     if sentinel == 0 {

@@ -121,9 +121,80 @@ fn note_other_class(class: &str) {
     log::info!("Entity table class: {class}");
 }
 
+/// How many of the table's first slots at the global `table` hold a live entity (one that records
+/// its own slot + 1 and itself), if it looks like the entity table.
+fn live_entities(table: usize) -> Option<usize> {
+    const SAMPLE: usize = 512;
+    let header = read_process_value::<usize>(table as *const usize)?;
+    if !super::discover::is_pointer(header) {
+        return None;
+    }
+    let begin = read_process_value::<usize>((header + ENTITIES) as *const usize)?;
+    let count = read_process_value::<usize>((header + CAPACITY) as *const usize)?;
+    if !super::discover::is_pointer(begin) || count == 0 || count > MAX_ENTITIES {
+        return None;
+    }
+    let slots = read_process_value::<[usize; SAMPLE]>(begin as *const _)?;
+    let live = slots
+        .iter()
+        .take(count.min(SAMPLE))
+        .enumerate()
+        .filter(|(slot, &entity)| {
+            entity != 0
+                && entity % 8 == 0
+                && read_process_value::<[usize; 2]>((entity + ENTITY_SLOT) as *const [usize; 2])
+                    .is_some_and(|[index, own]| index as u32 as usize == slot + 1 && own == entity)
+        })
+        .count();
+    Some(live)
+}
+
+static TABLE: super::discover::Found = super::discover::Found::new(Duration::from_secs(30));
+
+/// The global that points at the entity table: at the known RVA, or where it was found after a
+/// game update moved it (2.1.1 did).
+fn table(base: usize) -> Option<usize> {
+    const ENOUGH: usize = 4;
+    if let Some(found) = TABLE.get() {
+        return Some(found);
+    }
+    let known = base + TABLE_RVA;
+    if live_entities(known).is_some_and(|live| live >= ENOUGH) {
+        TABLE.set(known);
+        return Some(known);
+    }
+    TABLE.get_or_search(|| {
+        let started = Instant::now();
+        let mut found: Vec<(usize, usize)> = super::discover::find_pairs(
+            base,
+            |header, _| super::discover::is_pointer(header),
+            |address| live_entities(address).is_some_and(|live| live >= ENOUGH),
+        )
+        .into_iter()
+        .filter_map(|address| Some((address, live_entities(address)?)))
+        .collect();
+        found.sort_by_key(|(_, live)| std::cmp::Reverse(*live));
+        // Searched again every 30 s until found; only a find is worth a line.
+        if found.is_empty() {
+            return None;
+        }
+        log::info!(
+            "Entity table search ({} ms): {}",
+            started.elapsed().as_millis(),
+            found
+                .iter()
+                .take(8)
+                .map(|(address, live)| format!("RVA {:#x} ({live} live)", address - base))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        found.first().map(|(address, _)| *address)
+    })
+}
+
 fn scan() -> Option<(usize, Vec<Character>, Vec<(String, usize)>)> {
     let base = super::rtti::game_base()?;
-    let header = read_process_value::<usize>((base + TABLE_RVA) as *const usize)?;
+    let header = read_process_value::<usize>(table(base)? as *const usize)?;
     let begin = read_process_value::<usize>((header + ENTITIES) as *const usize)?;
     let count = read_process_value::<usize>((header + CAPACITY) as *const usize)?;
     if header == 0 || begin == 0 || count == 0 || count > MAX_ENTITIES {

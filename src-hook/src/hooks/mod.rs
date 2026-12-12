@@ -23,6 +23,7 @@ pub mod boss_trace;
 mod damage;
 mod damage_details;
 mod death;
+pub mod discover;
 pub mod enemy_hp;
 pub mod entities;
 mod ffi;
