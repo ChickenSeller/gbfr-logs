@@ -188,6 +188,22 @@ describe("buildOverlayState", () => {
     expect(result.enemies.map((enemy) => enemy.typeHash)).toEqual([0xdf348320]);
   });
 
+  it("lists only party members in the hall of shame", () => {
+    const miss = { missedLinks: 1, missedChains: 0, deaths: 0, downedMs: 0, autoRevives: 0 };
+    const withLeftovers = {
+      ...state,
+      // Actor 7: an actor left over from before the fight, with a gauge and a buff.
+      missed: { 0: miss, 1: miss, 7: miss },
+      statuses: { 7: {} },
+    } as unknown as EncounterState;
+    const result = buildOverlayState(withLeftovers, partyData, settings);
+
+    expect(result.damageTaken.map((row) => row.name)).toEqual([
+      expect.stringContaining("LLK"),
+      expect.stringContaining("古兰"),
+    ]);
+  });
+
   it("reports 0% instead of NaN before any damage", () => {
     const empty = encounter([player(0, "Pl0000", 0, 0)]);
     const result = buildOverlayState(empty, partyData, settings);

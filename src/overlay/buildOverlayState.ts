@@ -263,11 +263,20 @@ const overlayDamageTaken = (
   const characters = partyCharacters(encounterState);
   const misses = (index: number) =>
     (missed[index]?.missedLinks ?? 0) + (missed[index]?.missedChains ?? 0) + (missed[index]?.deaths ?? 0);
+  // Only the party: when a fight starts the game still has actors from before (a member of the
+  // previous quest, or this party's members under indices they no longer use), and their
+  // statuses and SBA gauges showed up as extra rows (a Narmaya nobody played).
+  const members = new Set([
+    ...Object.keys(encounterState.party).map(Number),
+    ...partyData.flatMap((member) => (member ? [member.actorIndex] : [])),
+  ]);
   // Members who missed something, died, took damage or got a debuff; most misses and deaths
   // first.
   const indices = [
     ...new Set([...Object.keys(taken), ...Object.keys(statuses), ...Object.keys(missed)].map(Number)),
-  ].sort((a, b) => misses(b) - misses(a) || (taken[b]?.totalDamage ?? 0) - (taken[a]?.totalDamage ?? 0));
+  ]
+    .filter((index) => members.size === 0 || members.has(index))
+    .sort((a, b) => misses(b) - misses(a) || (taken[b]?.totalDamage ?? 0) - (taken[a]?.totalDamage ?? 0));
 
   return indices.flatMap((index, i): OverlayDamageTaken[] => {
     const debuffs = sortStatuses(Object.values(statuses[index] ?? {}))
