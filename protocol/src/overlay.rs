@@ -41,21 +41,24 @@ pub enum OverlayWindow {
     EnemyHp,
     DamageTaken,
     CombatLog,
+    /// Plugins that change how the game plays, such as auto repeat.
+    Plugins,
 }
 
 impl OverlayWindow {
     /// Every window, in the order the tray and the menu list them.
-    pub const ALL: [OverlayWindow; 4] = [
+    pub const ALL: [OverlayWindow; 5] = [
         OverlayWindow::Meter,
         OverlayWindow::EnemyHp,
         OverlayWindow::DamageTaken,
         OverlayWindow::CombatLog,
+        OverlayWindow::Plugins,
     ];
 
     /// Whether the window is shown before the player changes it. The combat log scrolls
-    /// constantly, so it starts hidden.
+    /// constantly and the plugins are opened when wanted, so those start hidden.
     pub fn default_visible(self) -> bool {
-        !matches!(self, OverlayWindow::CombatLog)
+        !matches!(self, OverlayWindow::CombatLog | OverlayWindow::Plugins)
     }
 
     /// Id of the window's check item in the tray menu.
@@ -65,6 +68,7 @@ impl OverlayWindow {
             OverlayWindow::EnemyHp => "toggle_overlay_enemy_hp",
             OverlayWindow::DamageTaken => "toggle_overlay_damage_taken",
             OverlayWindow::CombatLog => "toggle_overlay_combat_log",
+            OverlayWindow::Plugins => "toggle_overlay_plugins",
         }
     }
 
@@ -75,6 +79,7 @@ impl OverlayWindow {
             OverlayWindow::EnemyHp => "Show Enemy HP",
             OverlayWindow::DamageTaken => "Show Hall of Shame",
             OverlayWindow::CombatLog => "Show Combat Log",
+            OverlayWindow::Plugins => "Show Plugins",
         }
     }
 

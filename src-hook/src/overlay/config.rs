@@ -32,6 +32,8 @@ pub struct OverlayConfig {
     pub damage_taken: DamageTakenConfig,
     pub show_combat_log: bool,
     pub combat_log: CombatLogConfig,
+    pub show_plugins: bool,
+    pub plugins: PluginsConfig,
     pub font: FontSettings,
     /// Opens and closes the in-game menu.
     pub menu_hotkey: super::hotkey::KeyCombo,
@@ -107,6 +109,7 @@ impl OverlayConfig {
         scale_position(&mut self.enemy_hp.position);
         scale_position(&mut self.damage_taken.position);
         scale_position(&mut self.combat_log.position);
+        scale_position(&mut self.plugins.position);
         scale_position(&mut self.menu_position);
         // Sizes follow the height, so the windows keep their share of the screen.
         let scale = |value: f32| clamp_or(value * sy, METER_SCALE_RANGE, value);
@@ -115,6 +118,47 @@ impl OverlayConfig {
         self.damage_taken.scale = scale(self.damage_taken.scale);
         self.combat_log.scale = scale(self.combat_log.scale);
         true
+    }
+}
+
+/// The plugins window and the plugin options kept between sessions. Whether a plugin is running
+/// is not kept: each starts off when the game starts.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct PluginsConfig {
+    pub position: Option<[f32; 2]>,
+    pub auto_repeat: AutoRepeatConfig,
+    /// Opens the quest's treasure boxes without walking up to them (solo only).
+    pub open_treasure: bool,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            position: None,
+            auto_repeat: AutoRepeatConfig::default(),
+            open_treasure: false,
+        }
+    }
+}
+
+pub const AUTO_REPEAT_COUNT_RANGE: (u32, u32) = (1, 999);
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct AutoRepeatConfig {
+    /// Stop after `count` quests in all, the one being played included; otherwise repeat until
+    /// turned off.
+    pub limit_count: bool,
+    pub count: u32,
+}
+
+impl Default for AutoRepeatConfig {
+    fn default() -> Self {
+        Self {
+            limit_count: false,
+            count: 10,
+        }
     }
 }
 
@@ -168,6 +212,8 @@ impl Default for OverlayConfig {
             damage_taken: DamageTakenConfig::default(),
             show_combat_log: protocol::OverlayWindow::CombatLog.default_visible(),
             combat_log: CombatLogConfig::default(),
+            show_plugins: protocol::OverlayWindow::Plugins.default_visible(),
+            plugins: PluginsConfig::default(),
             font: FontSettings::default(),
             menu_hotkey: super::hotkey::KeyCombo::default(),
             collapsed_sections: Vec::new(),
@@ -297,6 +343,7 @@ impl OverlayConfig {
             protocol::OverlayWindow::EnemyHp => &self.show_enemy_hp,
             protocol::OverlayWindow::DamageTaken => &self.show_damage_taken,
             protocol::OverlayWindow::CombatLog => &self.show_combat_log,
+            protocol::OverlayWindow::Plugins => &self.show_plugins,
         }
     }
 
@@ -306,10 +353,15 @@ impl OverlayConfig {
             protocol::OverlayWindow::EnemyHp => &mut self.show_enemy_hp,
             protocol::OverlayWindow::DamageTaken => &mut self.show_damage_taken,
             protocol::OverlayWindow::CombatLog => &mut self.show_combat_log,
+            protocol::OverlayWindow::Plugins => &mut self.show_plugins,
         }
     }
 
     fn sanitized(mut self) -> Self {
+        let repeat = &mut self.plugins.auto_repeat;
+        repeat.count = repeat
+            .count
+            .clamp(AUTO_REPEAT_COUNT_RANGE.0, AUTO_REPEAT_COUNT_RANGE.1);
         let enemy_defaults = EnemyHpConfig::default();
         let enemy = &mut self.enemy_hp;
         enemy.width = clamp_or(enemy.width, ENEMY_HP_WIDTH_RANGE, enemy_defaults.width);

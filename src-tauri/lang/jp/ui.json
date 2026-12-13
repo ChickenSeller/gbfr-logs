@@ -18,6 +18,7 @@
       "toggle-overlay-enemy-hp": "敵HPを表示",
       "toggle-overlay-damage-taken": "戦犯ランキングを表示",
       "toggle-overlay-combat-log": "戦闘ログを表示",
+      "toggle-overlay-plugins": "プラグインを表示",
       "toggle-overlay-menu": "ゲーム内設定画面を表示",
       "reset-windows": "ウィンドウをリセット",
       "export-diagnostics": "診断ファイルを書き出す",

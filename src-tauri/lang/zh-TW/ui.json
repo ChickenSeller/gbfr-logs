@@ -18,6 +18,7 @@
       "toggle-overlay-enemy-hp": "顯示敵人血量",
       "toggle-overlay-damage-taken": "顯示戰犯榜",
       "toggle-overlay-combat-log": "顯示戰鬥日誌",
+      "toggle-overlay-plugins": "顯示外掛",
       "toggle-overlay-menu": "顯示遊戲內設定介面",
       "reset-windows": "重設視窗",
       "export-diagnostics": "匯出診斷檔案",

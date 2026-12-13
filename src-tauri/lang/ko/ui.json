@@ -18,6 +18,7 @@
       "toggle-overlay-enemy-hp": "적 HP 표시",
       "toggle-overlay-damage-taken": "전범 랭킹 표시",
       "toggle-overlay-combat-log": "전투 로그 표시",
+      "toggle-overlay-plugins": "플러그인 표시",
       "toggle-overlay-menu": "게임 내 설정 화면 표시",
       "reset-windows": "창 초기화",
       "export-diagnostics": "진단 파일 내보내기",

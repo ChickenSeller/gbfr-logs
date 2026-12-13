@@ -65,6 +65,7 @@ impl OnBattleEndHook {
     fn run(&self, a1: *const usize) {
         unsafe { OnBattleEnd.call(a1) };
         super::reset_battle_identity_state();
+        super::auto_repeat::on_result_screen();
         let _ = self.tx.send(Message::OnBattleEnd);
     }
 }

@@ -224,6 +224,87 @@ impl Process {
         }
     }
 
+    /// The vtables of the class `decorated_name` (e.g. `.?AVResultRetryDialog@action@fsm@ui@@`),
+    /// each with the offset in the object of the sub-object it belongs to (0 for the primary
+    /// one). Found from the RTTI complete object locators that name the class, so they survive
+    /// game updates that move the code.
+    pub fn find_vtables(&self, decorated_name: &str) -> anyhow::Result<Vec<(u32, usize)>> {
+        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        let view = unsafe { PeView::module(self.module_handle.0 as *const u8) };
+        let sections: Vec<_> = view
+            .section_headers()
+            .iter()
+            .filter(|section| section.Characteristics & IMAGE_SCN_MEM_EXECUTE == 0)
+            .collect();
+        // Locators and vtables live in `.rdata`. Other sections are not scanned whole: some
+        // (`.bind`, parts of `.data`) have pages that cannot be read and would crash the game.
+        let read_only: Vec<_> = sections
+            .iter()
+            .filter(|section| section.Name.starts_with(b".rdata"))
+            .collect();
+        let dword = |bytes: &[u8], at: usize| {
+            bytes
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+
+        let mut needle = decorated_name.as_bytes().to_vec();
+        needle.push(0);
+        let descriptor_rva = sections
+            .iter()
+            .filter(|section| {
+                section.Name.starts_with(b".rdata") || section.Name.starts_with(b".data")
+            })
+            .find_map(|section| {
+                let bytes = view.get_section_bytes(section).ok()?;
+                let position = bytes
+                    .windows(needle.len())
+                    .position(|window| window == needle.as_slice())?;
+                (section.VirtualAddress as usize + position).checked_sub(0x10)
+            })
+            .ok_or_else(|| anyhow!("RTTI type descriptor not found: {decorated_name}"))?
+            as u32;
+
+        // Locator: { signature 1, offset, cd offset, type descriptor, hierarchy, self }, all
+        // RVAs on x64; `self` pointing back at it rules out chance matches.
+        let mut locators = Vec::new();
+        for section in &read_only {
+            let Ok(bytes) = view.get_section_bytes(section) else {
+                continue;
+            };
+            for at in (0..bytes.len().saturating_sub(24)).step_by(4) {
+                if dword(bytes, at + 12) != Some(descriptor_rva) || dword(bytes, at) != Some(1) {
+                    continue;
+                }
+                let rva = section.VirtualAddress + at as u32;
+                if dword(bytes, at + 20) == Some(rva) {
+                    locators.push((dword(bytes, at + 4).unwrap_or(0), rva));
+                }
+            }
+        }
+
+        // The vtable starts right after the pointer to its locator.
+        let mut vtables = Vec::new();
+        for (offset, locator_rva) in locators {
+            let pointer = (self.base_address + locator_rva as usize).to_le_bytes();
+            for section in &read_only {
+                let Ok(bytes) = view.get_section_bytes(section) else {
+                    continue;
+                };
+                for at in (0..bytes.len().saturating_sub(8)).step_by(8) {
+                    if bytes[at..at + 8] == pointer {
+                        let address = self.base_address + section.VirtualAddress as usize + at + 8;
+                        vtables.push((offset, address));
+                    }
+                }
+            }
+        }
+        if vtables.is_empty() {
+            return Err(anyhow!("No vtable found for {decorated_name}"));
+        }
+        Ok(vtables)
+    }
+
     /// Searches and returns the address where the signature itself begins.
     ///
     /// `search_address` resolves a captured call target, while this is intended for

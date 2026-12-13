@@ -18,6 +18,7 @@
       "toggle-overlay-enemy-hp": "Show Enemy HP",
       "toggle-overlay-damage-taken": "Show Hall of Shame",
       "toggle-overlay-combat-log": "Show Combat Log",
+      "toggle-overlay-plugins": "Show Plugins",
       "toggle-overlay-menu": "Show In-game Settings",
       "reset-windows": "Reset Windows",
       "export-diagnostics": "Export Diagnostics",

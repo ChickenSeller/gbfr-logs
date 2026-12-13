@@ -28,6 +28,7 @@ mod keyboard;
 mod message_loop;
 mod meter;
 mod placement;
+mod plugins;
 mod settings_menu;
 
 /// Presence of this file in the log directory disables the overlay at startup, so users can
@@ -199,6 +200,7 @@ struct OverlayRenderLoop {
     enemy_hp: enemy_hp::EnemyHpWindow,
     damage_taken: damage_taken::DamageTakenWindow,
     combat_log: combat_log::CombatLogWindow,
+    plugins: plugins::PluginsWindow,
     settings_editor: settings_menu::SettingsEditor,
     /// Latest snapshot from the app; `None` until it connects.
     snapshot: Option<feed::Snapshot>,
@@ -229,6 +231,7 @@ impl OverlayRenderLoop {
             enemy_hp: enemy_hp::EnemyHpWindow::default(),
             damage_taken: damage_taken::DamageTakenWindow::default(),
             combat_log: combat_log::CombatLogWindow::default(),
+            plugins: plugins::PluginsWindow::default(),
             settings_editor: settings_menu::SettingsEditor::new(tx),
             snapshot: None,
             saved_config: config.clone(),
@@ -719,6 +722,7 @@ impl ImguiRenderLoop for OverlayRenderLoop {
             self.enemy_hp.replace();
             self.damage_taken.replace();
             self.combat_log.replace();
+            self.plugins.replace();
         }
 
         if self.config.show_meter {
@@ -778,6 +782,14 @@ impl ImguiRenderLoop for OverlayRenderLoop {
                 transparency,
             );
         }
+        // The plugins run whether their window is shown or not.
+        let repeat = &self.config.plugins.auto_repeat;
+        crate::hooks::auto_repeat::set_options(repeat.limit_count.then_some(repeat.count));
+        crate::hooks::treasure::set_enabled(self.config.plugins.open_treasure);
+        if self.config.show_plugins {
+            self.plugins
+                .render(ui, self.menu_open, &mut self.config.plugins);
+        }
         if self.menu_open {
             // A copy, so the menu can borrow the loop mutably while editing.
             let settings = self
@@ -806,5 +818,6 @@ fn window_label(window: OverlayWindow) -> &'static str {
         OverlayWindow::EnemyHp => "敌人血量",
         OverlayWindow::DamageTaken => "战犯榜",
         OverlayWindow::CombatLog => "战斗日志",
+        OverlayWindow::Plugins => "插件",
     }
 }

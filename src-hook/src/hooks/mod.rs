@@ -18,6 +18,7 @@ use self::{damage::OnProcessDamageHook, player::OnLoadPlayerIdentityHook, quest:
 
 pub mod actions;
 mod area;
+pub mod auto_repeat;
 pub mod body_collision;
 pub mod boss_trace;
 mod damage;
@@ -37,6 +38,7 @@ mod sba;
 pub mod statuses;
 pub mod terrain;
 pub mod timeline;
+pub mod treasure;
 
 type GetEntityHashID0x58 = unsafe extern "system" fn(*const usize, *const u32) -> *const usize;
 
@@ -120,6 +122,25 @@ pub fn setup_hooks(tx: event::Tx) -> Result<()> {
         ),
     }
 
+    match auto_repeat::setup(&process) {
+        Ok(()) => {
+            info!("Auto repeat plugin hooks enabled");
+            crate::diagnostics::note("auto repeat", "enabled");
+        }
+        Err(error) => {
+            warn!("Auto repeat plugin unavailable: {error}");
+            crate::diagnostics::note("auto repeat", format!("unavailable: {error}"));
+        }
+    }
+
+    match treasure::setup(&process) {
+        Ok(()) => crate::diagnostics::note("treasure boxes", "enabled"),
+        Err(error) => {
+            warn!("Treasure box plugin unavailable: {error}");
+            crate::diagnostics::note("treasure boxes", format!("unavailable: {error}"));
+        }
+    }
+
     // This hooks the actual reward/result setup rather than the generic result
     // input operation, which is also reused by fall recovery and boss mechanics.
     match OnBattleEndHook::new(tx).setup(&process) {
@@ -166,6 +187,16 @@ pub fn disable_detours() {
     off("OnCheckSBACollision", &sba::OnCheckSBACollision);
     off("OnContinueSBAChain", &sba::OnContinueSBAChain);
     off("OnRemoteSBAUpdate", &sba::OnRemoteSBAUpdate);
+    off("InputPressed", &auto_repeat::InputPressed);
+    off("ValuateInputUpdate", &auto_repeat::ValuateInputUpdate);
+    off("RetryDialogUpdate", &auto_repeat::RetryDialogUpdate);
+    off("DoneConfirmStart", &auto_repeat::DoneConfirmStart);
+    off("UiButtonUpdate", &auto_repeat::UiButtonUpdate);
+    off("RewardPageInput", &auto_repeat::RewardPageInput);
+    off("CountdownSetup", &auto_repeat::CountdownSetup);
+    off("CheckConditionUpdate", &auto_repeat::CheckConditionUpdate);
+    off("RewardControllerUpdate", &auto_repeat::RewardControllerUpdate);
+    off("TreasureBoxUpdate", &treasure::TreasureBoxUpdate);
 }
 
 /// The injected hook can outlive the desktop app. When a new pipe client
