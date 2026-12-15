@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use hudhook::imgui::{Ui, WindowFlags};
+use hudhook::imgui::{TabItemFlags, Ui, WindowFlags};
 
-use super::config::{PluginsConfig, SigilSaleConfig, AUTO_REPEAT_COUNT_RANGE};
+use super::config::{PluginsConfig, SaleRule, SigilSaleConfig, AUTO_REPEAT_COUNT_RANGE};
 use crate::hooks::auto_repeat::{self, StopReason};
 use crate::hooks::sigil_sale::{self, SaleKind};
 use crate::hooks::sigils::{self, Names, Rules, Sigil};
@@ -31,6 +31,8 @@ struct SigilSaleState {
     read_at: Option<Instant>,
     /// A sale waiting for the player to confirm it.
     confirm: Option<SaleKind>,
+    /// The rules window just opened: select the tab of the rule in use.
+    restore_tab: bool,
     /// Each trait's icon name, read once.
     icons: HashMap<u32, Option<String>>,
 }
@@ -244,11 +246,20 @@ struct SalePreview<'a> {
 }
 
 fn preview<'a>(inventory: &'a [Sigil], config: &SigilSaleConfig) -> SalePreview<'a> {
+    // Only the active rule picks; the other tabs keep their choices for later.
+    fn only(active: SaleRule, rule: SaleRule, traits: &[u32]) -> &[u32] {
+        if active == rule {
+            traits
+        } else {
+            &[]
+        }
+    }
+    let active = config.active_rule;
     let rules = Rules {
-        main: &config.main_traits,
-        sub: &config.sub_traits,
-        pair: &config.pair_traits,
-        single: &config.single_traits,
+        main: only(active, SaleRule::Main, &config.main_traits),
+        sub: only(active, SaleRule::Sub, &config.sub_traits),
+        pair: only(active, SaleRule::Pair, &config.pair_traits),
+        single: only(active, SaleRule::Single, &config.single_traits),
         single_include_same: config.single_include_same,
         keep_max_level: config.keep_max_level,
     };
@@ -273,8 +284,9 @@ fn render_sigil_sale(
     state.refresh();
     let preview = preview(&state.inventory, &config.sigil_sale);
     ui.text(format!(
-        "背包 {} 个，符合条件 {} 个",
+        "背包 {} 个，「{}」符合 {} 个",
         state.inventory.len(),
+        config.sigil_sale.active_rule.name(),
         preview.picked.len()
     ));
     if interactive {
@@ -285,6 +297,7 @@ fn render_sigil_sale(
         };
         if ui.button(label) {
             state.open = !state.open;
+            state.restore_tab = state.open;
         }
     }
     if !sigil_sale::installed() {
@@ -357,15 +370,6 @@ fn render_sigil_sale(
     }
 }
 
-/// Which list of trait ids a rules tab edits.
-#[derive(Clone, Copy)]
-enum RuleList {
-    Main,
-    Sub,
-    Pair,
-    Single,
-}
-
 fn render_sigil_rules(ui: &Ui, config: &mut SigilSaleConfig, state: &mut SigilSaleState) {
     let display = ui.io().display_size;
     let default = [display[0] * 0.5 - 280.0, display[1] * 0.15];
@@ -382,13 +386,16 @@ fn render_sigil_rules(ui: &Ui, config: &mut SigilSaleConfig, state: &mut SigilSa
             config.window_position = Some(ui.window_pos());
             let summary = preview(&state.inventory, config);
             ui.text(format!(
-                "背包 {} 个 · 符合条件 {} 个 · 已排除：锁定 {}、装备中 {}",
+                "背包 {} 个 · 「{}」符合 {} 个 · 已排除：锁定 {}、装备中 {}",
                 state.inventory.len(),
+                config.active_rule.name(),
                 summary.picked.len(),
                 summary.locked,
                 summary.equipped
             ));
-            ui.text_disabled("满足任意一条规则即出售；锁定和装备中的因子永远不会被选中。");
+            ui.text_disabled(
+                "只按当前选中的分类出售，其他分类的勾选会保留但不生效；锁定和装备中的因子永远不会被选中。",
+            );
             ui.checkbox("排除最高等级（Lv15）的因子", &mut config.keep_max_level);
             ui.set_next_item_width(240.0);
             ui.input_text("搜索技能（支持拼音/首字母）", &mut state.search)
@@ -396,27 +403,47 @@ fn render_sigil_rules(ui: &Ui, config: &mut SigilSaleConfig, state: &mut SigilSa
                 .build();
 
             if let Some(_bar) = ui.tab_bar("##sigil_rules") {
-                if let Some(_tab) = ui.tab_item("按主技能") {
+                // Reopened: start on the rule in use rather than the first tab.
+                let restore = std::mem::take(&mut state.restore_tab);
+                let active = config.active_rule;
+                let rule_tab = |rule: SaleRule| {
+                    let flags = if restore && active == rule {
+                        TabItemFlags::SET_SELECTED
+                    } else {
+                        TabItemFlags::empty()
+                    };
+                    ui.tab_item_with_flags(rule.name(), None, flags)
+                };
+                let mut chosen = None;
+                if let Some(_tab) = rule_tab(SaleRule::Main) {
+                    chosen = Some(SaleRule::Main);
                     ui.text_disabled("主技能是所选之一的因子会被出售。");
-                    render_trait_list(ui, config, state, RuleList::Main);
+                    render_trait_list(ui, config, state, SaleRule::Main);
                 }
-                if let Some(_tab) = ui.tab_item("按副技能") {
+                if let Some(_tab) = rule_tab(SaleRule::Sub) {
+                    chosen = Some(SaleRule::Sub);
                     ui.text_disabled("副技能是所选之一的因子会被出售。");
-                    render_trait_list(ui, config, state, RuleList::Sub);
+                    render_trait_list(ui, config, state, SaleRule::Sub);
                 }
-                if let Some(_tab) = ui.tab_item("主副均在范围内") {
+                if let Some(_tab) = rule_tab(SaleRule::Pair) {
+                    chosen = Some(SaleRule::Pair);
                     ui.text_disabled(
                         "主技能和副技能都在所选范围内的因子会被出售；没有副技能的只看主技能。",
                     );
-                    render_trait_list(ui, config, state, RuleList::Pair);
+                    render_trait_list(ui, config, state, SaleRule::Pair);
                 }
-                if let Some(_tab) = ui.tab_item("单词条") {
+                if let Some(_tab) = rule_tab(SaleRule::Single) {
+                    chosen = Some(SaleRule::Single);
                     ui.text_disabled("只有一个技能、且是所选之一的因子会被出售。");
                     ui.checkbox("包含主副词条相同的因子", &mut config.single_include_same);
                     if ui.is_item_hovered() {
                         ui.tooltip_text("例如「昏迷抗性 / 昏迷抗性」也按单词条处理。");
                     }
-                    render_trait_list(ui, config, state, RuleList::Single);
+                    render_trait_list(ui, config, state, SaleRule::Single);
+                }
+                // The preview tab keeps the rule in use.
+                if let Some(rule) = chosen.filter(|_| !restore) {
+                    config.active_rule = rule;
                 }
                 if let Some(_tab) =
                     ui.tab_item(format!("预览 ({})###preview", summary.picked.len()))
@@ -434,17 +461,17 @@ fn render_trait_list(
     ui: &Ui,
     config: &mut SigilSaleConfig,
     state: &SigilSaleState,
-    list: RuleList,
+    list: SaleRule,
 ) {
     let names = Names::get();
     let mut counts: HashMap<u32, usize> = HashMap::new();
     for sigil in &state.inventory {
         let single = sigil.single_trait(config.single_include_same);
         let traits: &[Option<u32>] = match list {
-            RuleList::Main => &[Some(sigil.main)],
-            RuleList::Sub => &[sigil.sub],
-            RuleList::Pair => &[Some(sigil.main), sigil.sub],
-            RuleList::Single => &[single],
+            SaleRule::Main => &[Some(sigil.main)],
+            SaleRule::Sub => &[sigil.sub],
+            SaleRule::Pair => &[Some(sigil.main), sigil.sub],
+            SaleRule::Single => &[single],
         };
         // A trait twice on one sigil counts the sigil once.
         let mut seen = None;
@@ -456,10 +483,10 @@ fn render_trait_list(
         }
     }
     let selected = match list {
-        RuleList::Main => &mut config.main_traits,
-        RuleList::Sub => &mut config.sub_traits,
-        RuleList::Pair => &mut config.pair_traits,
-        RuleList::Single => &mut config.single_traits,
+        SaleRule::Main => &mut config.main_traits,
+        SaleRule::Sub => &mut config.sub_traits,
+        SaleRule::Pair => &mut config.pair_traits,
+        SaleRule::Single => &mut config.single_traits,
     };
     // Chosen traits stay listed even when no sigil has them right now.
     for id in selected.iter() {

@@ -145,8 +145,33 @@ impl Default for PluginsConfig {
     }
 }
 
-/// Which sigils the sigil sale plugin picks, by trait id. A sigil is picked when any rule
-/// matches; locked and equipped sigils never are.
+/// The sigil sale rules, one per rules tab.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SaleRule {
+    /// By main trait.
+    #[default]
+    Main,
+    /// By second trait.
+    Sub,
+    /// Main and second trait both in a set.
+    Pair,
+    /// A single trait.
+    Single,
+}
+
+impl SaleRule {
+    pub fn name(self) -> &'static str {
+        match self {
+            SaleRule::Main => "按主技能",
+            SaleRule::Sub => "按副技能",
+            SaleRule::Pair => "主副均在范围内",
+            SaleRule::Single => "单词条",
+        }
+    }
+}
+
+/// Which sigils the sigil sale plugin picks, by trait id. Only the active rule picks; locked and
+/// equipped sigils never are picked.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default)]
 pub struct SigilSaleConfig {
@@ -160,6 +185,9 @@ pub struct SigilSaleConfig {
     pub single_traits: Vec<u32>,
     /// A sigil whose second trait is its main trait again counts as a single-trait one.
     pub single_include_same: bool,
+    /// The rule in use: only the rules tab last chosen picks sigils; the others keep their
+    /// choices for later.
+    pub active_rule: SaleRule,
     /// Never picks a sigil at the highest level (15).
     pub keep_max_level: bool,
     /// Where the rules window was, in pixels.
