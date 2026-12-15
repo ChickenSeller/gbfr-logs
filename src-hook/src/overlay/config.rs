@@ -188,6 +188,8 @@ pub struct SigilSaleConfig {
     /// The rule in use: only the rules tab last chosen picks sigils; the others keep their
     /// choices for later.
     pub active_rule: SaleRule,
+    /// Only the sigils ticked one by one in the preview are sold.
+    pub confirm_each: bool,
     /// Never picks a sigil at the highest level (15).
     pub keep_max_level: bool,
     /// Where the rules window was, in pixels.

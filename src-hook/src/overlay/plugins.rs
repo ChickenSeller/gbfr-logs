@@ -1,7 +1,7 @@
 //! In-game plugins window: features that act on the game rather than show data. Its options can
 //! be changed while the menu is open; otherwise it only shows what the plugins are doing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use hudhook::imgui::{TabItemFlags, Ui, WindowFlags};
@@ -35,6 +35,26 @@ struct SigilSaleState {
     restore_tab: bool,
     /// Each trait's icon name, read once.
     icons: HashMap<u32, Option<String>>,
+    /// Sigils ticked in the preview (by instance) when each is confirmed one by one.
+    ticked: HashSet<u32>,
+    /// The preview row the keyboard or gamepad is on.
+    cursor: usize,
+    /// The cursor moved by keyboard or gamepad: scroll it into view.
+    scroll_to_cursor: bool,
+    gamepad: super::gamepad::Gamepad,
+    /// The preview list had focus last frame (gamepad presses count only after that).
+    list_focused: bool,
+}
+
+impl SigilSaleState {
+    /// What a sale sells: the picked sigils, or, confirming one by one, the ticked ones of them.
+    fn to_sell<'a>(&self, picked: &[&'a Sigil], confirm_each: bool) -> Vec<&'a Sigil> {
+        picked
+            .iter()
+            .copied()
+            .filter(|sigil| !confirm_each || self.ticked.contains(&sigil.instance))
+            .collect()
+    }
 }
 
 /// How often the inventory is read again while the plugins window shows the sale.
@@ -102,6 +122,8 @@ fn trait_category(icon: &str) -> Option<TraitCategory> {
 }
 
 const UNKNOWN_TRAIT_COLOR: [f32; 4] = [0.4, 0.4, 0.4, 1.0];
+/// Behind the preview row the keyboard or gamepad is on.
+const CURSOR_ROW_COLOR: [f32; 4] = [0.35, 0.55, 0.95, 0.35];
 /// Cyan, white, purple, from the top left to the bottom right.
 const CHARACTER_GRADIENT: [[f32; 4]; 3] = [
     [0.20, 0.85, 0.95, 1.0],
@@ -283,12 +305,17 @@ fn render_sigil_sale(
     }
     state.refresh();
     let preview = preview(&state.inventory, &config.sigil_sale);
+    let confirm_each = config.sigil_sale.confirm_each;
+    let to_sell = state.to_sell(&preview.picked, confirm_each);
     ui.text(format!(
         "背包 {} 个，「{}」符合 {} 个",
         state.inventory.len(),
         config.sigil_sale.active_rule.name(),
         preview.picked.len()
     ));
+    if confirm_each {
+        ui.text(format!("逐个确认：已勾选 {} 个", to_sell.len()));
+    }
     if interactive {
         let label = if state.open {
             "关闭筛选条件"
@@ -307,43 +334,36 @@ fn render_sigil_sale(
     let outcome = sigil_sale::outcome();
     if interactive && !outcome.running {
         match state.confirm {
+            // A click sells at once; only a sale asked for on the gamepad waits for A.
             None => {
-                let none = preview.picked.is_empty();
-                ui.disabled(none, || {
+                let instances = || to_sell.iter().map(|sigil| sigil.instance).collect();
+                ui.disabled(to_sell.is_empty(), || {
                     if ui.button("卖成金币") {
-                        state.confirm = Some(SaleKind::Rupies);
+                        sigil_sale::sell(SaleKind::Rupies, instances());
                     }
                     ui.same_line();
                     if ui.button("换成奖券") {
-                        state.confirm = Some(SaleKind::Vouchers);
+                        sigil_sale::sell(SaleKind::Vouchers, instances());
                     }
                 });
                 if ui.is_item_hovered() {
                     ui.tooltip_text(
-                        "直接按游戏的结算方式出售，不需要打开商店。\n锁定、装备中、用于装备方案的因子会跳过；金币或奖券到达持有上限时停止。",
+                        "点击后立即出售，无法撤销。直接按游戏的结算方式出售，不需要打开商店。\n锁定、装备中、用于装备方案的因子会跳过；金币或奖券到达持有上限时停止。",
                     );
                 }
             }
             Some(kind) => {
                 let what = match kind {
                     SaleKind::Rupies => "卖成金币",
-                    SaleKind::Vouchers => "换成万事屋抽奖券",
+                    SaleKind::Vouchers => "换成奖券",
                 };
                 ui.text_colored(
                     WARNING_COLOR,
-                    format!("确定把 {} 个因子{what}？无法撤销。", preview.picked.len()),
+                    format!(
+                        "等待手柄确认{what}（{} 个）：A/× 确定，B/○ 取消",
+                        to_sell.len()
+                    ),
                 );
-                if ui.button("确定") {
-                    sigil_sale::sell(
-                        kind,
-                        preview.picked.iter().map(|sigil| sigil.instance).collect(),
-                    );
-                    state.confirm = None;
-                }
-                ui.same_line();
-                if ui.button("取消") {
-                    state.confirm = None;
-                }
             }
         }
     }
@@ -398,8 +418,8 @@ fn render_sigil_rules(ui: &Ui, config: &mut SigilSaleConfig, state: &mut SigilSa
             );
             ui.checkbox("排除最高等级（Lv15）的因子", &mut config.keep_max_level);
             ui.set_next_item_width(240.0);
-            ui.input_text("搜索技能（支持拼音/首字母）", &mut state.search)
-                .hint("如：攻击 / gongji / gj")
+            ui.input_text("搜索（支持拼音/首字母）", &mut state.search)
+                .hint("技能名，预览页也可搜因子名：攻击 / gongji / gj")
                 .build();
 
             if let Some(_bar) = ui.tab_bar("##sigil_rules") {
@@ -448,7 +468,8 @@ fn render_sigil_rules(ui: &Ui, config: &mut SigilSaleConfig, state: &mut SigilSa
                 if let Some(_tab) =
                     ui.tab_item(format!("预览 ({})###preview", summary.picked.len()))
                 {
-                    render_sale_preview(ui, &summary.picked, state);
+                    let picked: Vec<Sigil> = summary.picked.iter().map(|sigil| **sigil).collect();
+                    render_sale_preview(ui, &picked, state, config);
                 }
             }
         });
@@ -524,25 +545,213 @@ fn render_trait_list(
     });
 }
 
-fn render_sale_preview(ui: &Ui, picked: &[&Sigil], state: &SigilSaleState) {
+/// Keys that move or toggle the preview cursor this frame.
+fn keyboard_list_input(ui: &Ui) -> super::gamepad::ListInput {
+    use hudhook::imgui::Key;
+    let mut input = super::gamepad::ListInput::default();
+    if ui.is_key_pressed(Key::UpArrow) {
+        input.moved -= 1;
+    }
+    if ui.is_key_pressed(Key::DownArrow) {
+        input.moved += 1;
+    }
+    if ui.is_key_pressed(Key::PageUp) {
+        input.moved -= 10;
+    }
+    if ui.is_key_pressed(Key::PageDown) {
+        input.moved += 10;
+    }
+    if ui.is_key_pressed_no_repeat(Key::Enter)
+        || ui.is_key_pressed_no_repeat(Key::KeypadEnter)
+        || ui.is_key_pressed_no_repeat(Key::Space)
+    {
+        input.toggle = true;
+    }
+    input
+}
+
+/// Whether a sigil matches the search box: its name or either trait's, by characters or pinyin.
+fn sigil_matches(sigil: &Sigil, search: &str) -> bool {
     let names = Names::get();
+    if search.trim().is_empty() {
+        return true;
+    }
+    Names::name_matches(&names.sigil_name(sigil.id), search)
+        || Names::name_matches(&names.trait_name(sigil.main), search)
+        || sigil
+            .sub
+            .is_some_and(|sub| Names::name_matches(&names.trait_name(sub), search))
+}
+
+/// The preview: every picked sigil, narrowed to those matching the search box (only what is
+/// shown; a sale without one-by-one confirmation still sells all picked).
+fn render_sale_preview(
+    ui: &Ui,
+    all: &[Sigil],
+    state: &mut SigilSaleState,
+    config: &mut SigilSaleConfig,
+) {
+    let names = Names::get();
+    // The preview may be driven by the gamepad: the game ignores the pads meanwhile.
+    super::gamepad::block_game();
+    let picked: Vec<Sigil> = all
+        .iter()
+        .filter(|sigil| sigil_matches(sigil, &state.search))
+        .copied()
+        .collect();
+    let picked = picked.as_slice();
+    ui.checkbox("逐个确认", &mut config.confirm_each);
+    if ui.is_item_hovered() {
+        ui.tooltip_text(
+            "勾选后，只出售下面逐个勾上的因子。\n键盘：↑↓ 移动，PgUp/PgDn 翻页，回车或空格勾选。\n手柄：十字键或左摇杆 ↑↓ 移动，LB/RB 翻页，A/× 勾选。\n上方搜索框可按因子名或技能名筛选列表。",
+        );
+    }
+    if picked.len() != all.len() {
+        ui.same_line();
+        ui.text_disabled(format!("显示 {} / {}", picked.len(), all.len()));
+    }
+    let confirm_each = config.confirm_each;
+    // What □ / △ would sell: all picked, or the ticked ones of them.
+    let to_sell: Vec<u32> = all
+        .iter()
+        .filter(|sigil| !confirm_each || state.ticked.contains(&sigil.instance))
+        .map(|sigil| sigil.instance)
+        .collect();
+    if let Some(kind) = state.confirm {
+        let what = match kind {
+            SaleKind::Rupies => "卖成金币",
+            SaleKind::Vouchers => "换成万事屋抽奖券",
+        };
+        ui.text_colored(
+            WARNING_COLOR,
+            format!(
+                "确定把 {} 个因子{what}？无法撤销。手柄 A/× 确定，B/○ 取消。",
+                to_sell.len()
+            ),
+        );
+    } else {
+        ui.text_disabled("手柄：□ 卖成金币，△ 换成奖券（按后再确认）");
+    }
+    if confirm_each {
+        let ticked = all
+            .iter()
+            .filter(|sigil| state.ticked.contains(&sigil.instance))
+            .count();
+        ui.same_line();
+        ui.text(format!("已勾选 {ticked} / {}", all.len()));
+        // Both act on the rows shown.
+        ui.same_line();
+        if ui.small_button("全选") {
+            state
+                .ticked
+                .extend(picked.iter().map(|sigil| sigil.instance));
+        }
+        ui.same_line();
+        if ui.small_button("全不选") {
+            for sigil in picked {
+                state.ticked.remove(&sigil.instance);
+            }
+        }
+    }
+    state.cursor = state.cursor.min(picked.len().saturating_sub(1));
+
+    let row_height = ui.frame_height_with_spacing();
     ui.child_window("##sale_preview").build(|| {
         if picked.is_empty() {
             ui.text_disabled("没有符合条件的因子。");
         }
-        let trait_text = |id: u32, level: u32| {
-            trait_marker(ui, state.icon(id));
-            ui.same_line();
-            ui.align_text_to_frame_padding();
-            ui.text(format!("{} Lv{level}", names.trait_name(id)));
-        };
+        // Keyboard and gamepad drive the cursor while this list (not a text box) has focus.
+        let focused = ui.is_window_focused_with_flags(
+            hudhook::imgui::WindowFocusedFlags::ROOT_AND_CHILD_WINDOWS,
+        ) && !ui.is_any_item_active();
+        if focused {
+            if !state.list_focused {
+                state.gamepad.reset();
+            }
+            let keys = keyboard_list_input(ui);
+            let pad = state.gamepad.list_input();
+            if let Some(kind) = state.confirm {
+                // A sale asked for by □ or △ waits: A confirms it, B drops it.
+                if pad.toggle {
+                    sigil_sale::sell(kind, to_sell.clone());
+                    state.confirm = None;
+                } else if pad.cancel {
+                    state.confirm = None;
+                }
+            } else {
+                if confirm_each && !picked.is_empty() {
+                    let moved = keys.moved + pad.moved;
+                    if moved != 0 {
+                        let last = picked.len() as i64 - 1;
+                        state.cursor = (state.cursor as i64 + moved as i64).clamp(0, last) as usize;
+                        state.scroll_to_cursor = true;
+                    }
+                    if keys.toggle || pad.toggle {
+                        let instance = picked[state.cursor].instance;
+                        if !state.ticked.remove(&instance) {
+                            state.ticked.insert(instance);
+                        }
+                    }
+                }
+                let idle = !sigil_sale::outcome().running && !to_sell.is_empty();
+                if idle && pad.west {
+                    state.confirm = Some(SaleKind::Rupies);
+                } else if idle && pad.north {
+                    state.confirm = Some(SaleKind::Vouchers);
+                }
+            }
+        }
+        state.list_focused = focused;
+        if std::mem::take(&mut state.scroll_to_cursor) {
+            let target = state.cursor as f32 * row_height;
+            let view = ui.window_size()[1];
+            let scroll = ui.scroll_y();
+            if target < scroll {
+                ui.set_scroll_y(target);
+            } else if target + row_height > scroll + view {
+                ui.set_scroll_y(target + row_height - view);
+            }
+        }
+
         // Only the rows in view are drawn: the list can hold thousands.
         let mut clipper = hudhook::imgui::ListClipper::new(picked.len() as i32)
-            .items_height(ui.frame_height_with_spacing())
+            .items_height(row_height)
             .begin(ui);
         while clipper.step() {
             for index in clipper.display_start()..clipper.display_end() {
-                let sigil = picked[index as usize];
+                let index = index as usize;
+                let sigil = picked[index];
+                if confirm_each {
+                    if index == state.cursor {
+                        let [x, y] = ui.cursor_screen_pos();
+                        let width = ui.content_region_avail()[0];
+                        ui.get_window_draw_list()
+                            .add_rect(
+                                [x - 2.0, y],
+                                [x + width, y + ui.frame_height()],
+                                CURSOR_ROW_COLOR,
+                            )
+                            .filled(true)
+                            .rounding(3.0)
+                            .build();
+                    }
+                    let mut on = state.ticked.contains(&sigil.instance);
+                    if ui.checkbox(format!("##tick{:08x}", sigil.instance), &mut on) {
+                        if on {
+                            state.ticked.insert(sigil.instance);
+                        } else {
+                            state.ticked.remove(&sigil.instance);
+                        }
+                        state.cursor = index;
+                    }
+                    ui.same_line();
+                }
+                let trait_text = |id: u32, level: u32| {
+                    trait_marker(ui, state.icon(id));
+                    ui.same_line();
+                    ui.align_text_to_frame_padding();
+                    ui.text(format!("{} Lv{level}", names.trait_name(id)));
+                };
                 ui.align_text_to_frame_padding();
                 ui.text(format!(
                     "{} Lv{}  ·",

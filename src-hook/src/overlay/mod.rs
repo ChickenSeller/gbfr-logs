@@ -23,6 +23,7 @@ mod dinput;
 mod enemy_hp;
 mod feed;
 mod fonts;
+mod gamepad;
 mod hotkey;
 mod keyboard;
 mod message_loop;
@@ -53,11 +54,12 @@ pub fn setup(tx: crate::event::Tx) {
 
     // Each group releases one part of the game's input while the menu is open. A failure only
     // costs that part; the overlay and damage tracking keep working.
-    let input_hooks: [(&str, fn() -> anyhow::Result<()>); 4] = [
+    let input_hooks: [(&str, fn() -> anyhow::Result<()>); 5] = [
         ("cursor", cursor::install),
         ("keyboard", keyboard::install),
         ("message", message_loop::install),
         ("DirectInput", dinput::install),
+        ("gamepad", gamepad::install),
     ];
     for (name, install) in input_hooks {
         if let Err(error) = install() {
@@ -118,6 +120,7 @@ pub fn shutdown() {
     off("ClipCursor", &cursor::ClipCursorHook);
     off("SetCursorPos", &cursor::SetCursorPosHook);
     off("GetCursorPos", &cursor::GetCursorPosHook);
+    off("XInputGetState", &gamepad::XInputGetStateHook);
     off("GetAsyncKeyState", &keyboard::GetAsyncKeyStateHook);
     off("GetKeyState", &keyboard::GetKeyStateHook);
     off("GetKeyboardState", &keyboard::GetKeyboardStateHook);
