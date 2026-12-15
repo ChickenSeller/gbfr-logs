@@ -15,7 +15,9 @@ use anyhow::{anyhow, Result};
 use hudhook::windows::core::s;
 use hudhook::windows::Win32::Foundation::{BOOL, POINT, RECT, TRUE};
 use hudhook::windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use hudhook::windows::Win32::UI::WindowsAndMessaging::GetClipCursor;
+use hudhook::windows::Win32::UI::WindowsAndMessaging::{
+    GetClipCursor, GetCursorInfo, CURSORINFO, CURSOR_SHOWING,
+};
 use log::{info, warn};
 
 use retour::static_detour;
@@ -77,6 +79,17 @@ pub fn install() -> Result<()> {
     }
     info!("Overlay cursor hooks installed");
     Ok(())
+}
+
+/// Whether Windows shows its own cursor now. The game hides it while playing but shows it in
+/// some screens and in windowed mode; the overlay draws its cursor only when it is hidden, so
+/// there are never two.
+pub fn os_cursor_shown() -> bool {
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags.0 & CURSOR_SHOWING.0 != 0
 }
 
 fn hooks_ready() -> bool {

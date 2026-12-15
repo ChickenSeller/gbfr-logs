@@ -707,8 +707,9 @@ impl ImguiRenderLoop for OverlayRenderLoop {
         keyboard::set_blocked(self.menu_open);
         message_loop::set_blocked(self.menu_open);
         keyboard::sync_modifiers(ctx.io_mut());
-        // The game hides the OS cursor; let ImGui draw one while the menu takes input.
-        ctx.io_mut().mouse_draw_cursor = self.menu_open;
+        // The game usually hides the OS cursor; let ImGui draw one while the menu takes input,
+        // unless Windows already shows its own (two cursors otherwise).
+        ctx.io_mut().mouse_draw_cursor = self.menu_open && !cursor::os_cursor_shown();
     }
 
     fn render(&mut self, ui: &mut imgui::Ui) {
