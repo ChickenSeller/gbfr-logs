@@ -130,6 +130,7 @@ pub struct PluginsConfig {
     pub auto_repeat: AutoRepeatConfig,
     /// Opens the quest's treasure boxes without walking up to them (solo only).
     pub open_treasure: bool,
+    pub sigil_sale: SigilSaleConfig,
 }
 
 impl Default for PluginsConfig {
@@ -138,8 +139,30 @@ impl Default for PluginsConfig {
             position: None,
             auto_repeat: AutoRepeatConfig::default(),
             open_treasure: false,
+            sigil_sale: SigilSaleConfig::default(),
         }
     }
+}
+
+/// Which sigils the sigil sale plugin picks, by trait id. A sigil is picked when any rule
+/// matches; locked and equipped sigils never are.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct SigilSaleConfig {
+    /// Picked when its main trait is one of these.
+    pub main_traits: Vec<u32>,
+    /// Picked when its second trait is one of these.
+    pub sub_traits: Vec<u32>,
+    /// Picked when its main trait and its second trait (if it has one) are both among these.
+    pub pair_traits: Vec<u32>,
+    /// Picked when it has a single trait and it is one of these.
+    pub single_traits: Vec<u32>,
+    /// A sigil whose second trait is its main trait again counts as a single-trait one.
+    pub single_include_same: bool,
+    /// Never picks a sigil at the highest level (15).
+    pub keep_max_level: bool,
+    /// Where the rules window was, in pixels.
+    pub window_position: Option<[f32; 2]>,
 }
 
 pub const AUTO_REPEAT_COUNT_RANGE: (u32, u32) = (1, 999);

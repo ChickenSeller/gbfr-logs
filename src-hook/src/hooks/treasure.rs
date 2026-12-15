@@ -7,7 +7,8 @@
 //! (slot 115) runs on the game thread; while this plugin is on, a closed box calls its interact
 //! function there with the local player's handle, once.
 //!
-//! Solo only, like auto repeat.
+//! Solo and online: the interact function only opens the box for the local player, as pressing
+//! the button does.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -81,7 +82,7 @@ pub fn setup(process: &Process) -> Result<()> {
 }
 
 fn open_if_closed(this: usize) {
-    if !ENABLED.load(Ordering::Relaxed) || super::auto_repeat::online() {
+    if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let state = super::read_process_value::<u32>((this + STATE) as *const u32);

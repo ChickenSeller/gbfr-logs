@@ -1,10 +1,15 @@
 //! In-game plugins window: features that act on the game rather than show data. Its options can
 //! be changed while the menu is open; otherwise it only shows what the plugins are doing.
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use hudhook::imgui::{Ui, WindowFlags};
 
-use super::config::{PluginsConfig, AUTO_REPEAT_COUNT_RANGE};
+use super::config::{PluginsConfig, SigilSaleConfig, AUTO_REPEAT_COUNT_RANGE};
 use crate::hooks::auto_repeat::{self, StopReason};
+use crate::hooks::sigil_sale::{self, SaleKind};
+use crate::hooks::sigils::{self, Names, Rules, Sigil};
 
 /// Default layout: under the menu's default place, on the left.
 const DEFAULT_POSITION: [f32; 2] = [25.0, 420.0];
@@ -14,6 +19,178 @@ const WARNING_COLOR: [f32; 4] = [0.95, 0.75, 0.35, 1.0];
 #[derive(Default)]
 pub struct PluginsWindow {
     placement: super::placement::Placement,
+    sigil_sale: SigilSaleState,
+}
+
+/// The sigil sale rules window and the inventory it was last given.
+#[derive(Default)]
+struct SigilSaleState {
+    open: bool,
+    search: String,
+    inventory: Vec<Sigil>,
+    read_at: Option<Instant>,
+    /// A sale waiting for the player to confirm it.
+    confirm: Option<SaleKind>,
+    /// Each trait's icon name, read once.
+    icons: HashMap<u32, Option<String>>,
+}
+
+/// How often the inventory is read again while the plugins window shows the sale.
+const INVENTORY_REFRESH: Duration = Duration::from_secs(2);
+
+impl SigilSaleState {
+    fn refresh(&mut self) {
+        if self
+            .read_at
+            .is_some_and(|at| at.elapsed() < INVENTORY_REFRESH)
+        {
+            return;
+        }
+        self.read_at = Some(Instant::now());
+        if let Some(inventory) = sigils::inventory() {
+            self.inventory = inventory;
+        }
+        let mut new_icons = false;
+        for sigil in &self.inventory {
+            for id in std::iter::once(sigil.main).chain(sigil.sub) {
+                if !self.icons.contains_key(&id) {
+                    self.icons.insert(id, sigils::trait_icon(id));
+                    new_icons = true;
+                }
+            }
+        }
+        if new_icons {
+            log_icons(&self.icons);
+        }
+    }
+
+    fn icon(&self, id: u32) -> Option<&str> {
+        self.icons.get(&id).and_then(|icon| icon.as_deref())
+    }
+}
+
+/// A trait's category, from its icon name (`01_00`, `02_05`, `05_pl0000`, ...): the game colours
+/// the icon by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraitCategory {
+    /// 基础能力: silver grey.
+    Basic,
+    /// 攻击: orange.
+    Attack,
+    /// 防御: blue.
+    Defense,
+    /// 辅助: pink.
+    Support,
+    /// 特殊: purple.
+    Special,
+    /// 特殊, one character's own: cyan to blue to purple.
+    Character,
+}
+
+fn trait_category(icon: &str) -> Option<TraitCategory> {
+    Some(match icon.get(..2)? {
+        "01" => TraitCategory::Basic,
+        "02" => TraitCategory::Attack,
+        "03" => TraitCategory::Defense,
+        "04" => TraitCategory::Support,
+        "05" if icon[2..].starts_with("_pl") => TraitCategory::Character,
+        "05" => TraitCategory::Special,
+        _ => return None,
+    })
+}
+
+const UNKNOWN_TRAIT_COLOR: [f32; 4] = [0.4, 0.4, 0.4, 1.0];
+/// Cyan, white, purple, from the top left to the bottom right.
+const CHARACTER_GRADIENT: [[f32; 4]; 3] = [
+    [0.20, 0.85, 0.95, 1.0],
+    [0.97, 0.97, 1.00, 1.0],
+    [0.62, 0.30, 0.95, 1.0],
+];
+
+/// The character gradient's colour at `t` (0 top left, 1 bottom right).
+fn character_gradient(t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        lerp_color(CHARACTER_GRADIENT[0], CHARACTER_GRADIENT[1], t * 2.0)
+    } else {
+        lerp_color(CHARACTER_GRADIENT[1], CHARACTER_GRADIENT[2], t * 2.0 - 1.0)
+    }
+}
+
+fn category_color(category: TraitCategory) -> [f32; 4] {
+    match category {
+        TraitCategory::Basic => [0.76, 0.78, 0.82, 1.0],
+        TraitCategory::Attack => [0.96, 0.56, 0.16, 1.0],
+        TraitCategory::Defense => [0.28, 0.56, 0.96, 1.0],
+        TraitCategory::Support => [0.96, 0.46, 0.72, 1.0],
+        TraitCategory::Special => [0.66, 0.40, 0.92, 1.0],
+        TraitCategory::Character => CHARACTER_GRADIENT[1],
+    }
+}
+
+fn lerp_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// A filled circle in the trait's category colour, as the game's icons show it; a character's
+/// own traits get a diagonal cyan-white-purple gradient.
+fn trait_marker(ui: &Ui, icon: Option<&str>) {
+    let size = ui.text_line_height() * 0.75;
+    let [x, y] = ui.cursor_screen_pos();
+    let radius = size * 0.5;
+    let center = [x + radius, y + ui.frame_height() * 0.5];
+    let draw = ui.get_window_draw_list();
+    match icon.and_then(trait_category) {
+        Some(TraitCategory::Character) => {
+            // The circle as one-pixel rows; along a row the diagonal gradient is linear, so each
+            // row is one or two strips with their ends' colours, split where it turns white.
+            let (left, top) = (center[0] - radius, center[1] - radius);
+            let at = |px: f32, py: f32| ((px - left) + (py - top)) / (2.0 * size);
+            let rows = size.ceil().max(1.0) as i32;
+            for row in 0..rows {
+                let y0 = top + row as f32;
+                let mid_y = y0 + 0.5;
+                let dy = mid_y - center[1];
+                let half = (radius * radius - dy * dy).max(0.0).sqrt();
+                if half <= 0.0 {
+                    continue;
+                }
+                let (x0, x1) = (center[0] - half, center[0] + half);
+                let (t0, t1) = (at(x0, mid_y), at(x1, mid_y));
+                let mut stops = vec![(x0, t0)];
+                if t0 < 0.5 && t1 > 0.5 {
+                    stops.push((x0 + (x1 - x0) * (0.5 - t0) / (t1 - t0), 0.5));
+                }
+                stops.push((x1, t1));
+                for pair in stops.windows(2) {
+                    let ((a, ta), (b, tb)) = (pair[0], pair[1]);
+                    let (ca, cb) = (character_gradient(ta), character_gradient(tb));
+                    draw.add_rect_filled_multicolor([a, y0], [b, y0 + 1.0], ca, cb, cb, ca);
+                }
+            }
+        }
+        category => {
+            let color = category.map_or(UNKNOWN_TRAIT_COLOR, category_color);
+            draw.add_circle(center, radius, color).filled(true).build();
+        }
+    }
+    ui.dummy([size, ui.frame_height()]);
+}
+
+/// Logs which traits share each icon, to tell the icons' categories apart.
+fn log_icons(icons: &HashMap<u32, Option<String>>) {
+    let names = Names::get();
+    let mut groups: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (id, icon) in icons {
+        groups
+            .entry(icon.as_deref().unwrap_or("?"))
+            .or_default()
+            .push(names.trait_name(*id));
+    }
+    for (icon, mut traits) in groups {
+        traits.sort();
+        log::info!("Sigil trait icon {icon}: {}", traits.join("、"));
+    }
 }
 
 impl PluginsWindow {
@@ -43,6 +220,8 @@ impl PluginsWindow {
                 render_auto_repeat(ui, interactive, config);
                 ui.separator();
                 render_treasure(ui, interactive, config);
+                ui.separator();
+                render_sigil_sale(ui, interactive, config, &mut self.sigil_sale);
                 window_size = ui.window_size();
                 if interactive {
                     config.position = Some(ui.window_pos());
@@ -51,7 +230,309 @@ impl PluginsWindow {
         if window_size[0] > 0.0 {
             self.placement.set_size(window_size);
         }
+        if interactive && self.sigil_sale.open {
+            render_sigil_rules(ui, &mut config.sigil_sale, &mut self.sigil_sale);
+        }
     }
+}
+
+/// What the rules pick from the inventory, and why the others are left.
+struct SalePreview<'a> {
+    picked: Vec<&'a Sigil>,
+    locked: usize,
+    equipped: usize,
+}
+
+fn preview<'a>(inventory: &'a [Sigil], config: &SigilSaleConfig) -> SalePreview<'a> {
+    let rules = Rules {
+        main: &config.main_traits,
+        sub: &config.sub_traits,
+        pair: &config.pair_traits,
+        single: &config.single_traits,
+        single_include_same: config.single_include_same,
+        keep_max_level: config.keep_max_level,
+    };
+    SalePreview {
+        picked: inventory.iter().filter(|s| rules.picks(s)).collect(),
+        locked: inventory.iter().filter(|s| s.locked).count(),
+        equipped: inventory.iter().filter(|s| s.equipped && !s.locked).count(),
+    }
+}
+
+fn render_sigil_sale(
+    ui: &Ui,
+    interactive: bool,
+    config: &mut PluginsConfig,
+    state: &mut SigilSaleState,
+) {
+    ui.text("因子出售");
+    if !sigils::installed() {
+        ui.text_colored(WARNING_COLOR, "当前游戏版本不支持");
+        return;
+    }
+    state.refresh();
+    let preview = preview(&state.inventory, &config.sigil_sale);
+    ui.text(format!(
+        "背包 {} 个，符合条件 {} 个",
+        state.inventory.len(),
+        preview.picked.len()
+    ));
+    if interactive {
+        let label = if state.open {
+            "关闭筛选条件"
+        } else {
+            "设置筛选条件"
+        };
+        if ui.button(label) {
+            state.open = !state.open;
+        }
+    }
+    if !sigil_sale::installed() {
+        ui.text_colored(WARNING_COLOR, "出售：当前游戏版本不支持");
+        return;
+    }
+    let outcome = sigil_sale::outcome();
+    if interactive && !outcome.running {
+        match state.confirm {
+            None => {
+                let none = preview.picked.is_empty();
+                ui.disabled(none, || {
+                    if ui.button("卖成金币") {
+                        state.confirm = Some(SaleKind::Rupies);
+                    }
+                    ui.same_line();
+                    if ui.button("换成奖券") {
+                        state.confirm = Some(SaleKind::Vouchers);
+                    }
+                });
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(
+                        "直接按游戏的结算方式出售，不需要打开商店。\n锁定、装备中、用于装备方案的因子会跳过；金币或奖券到达持有上限时停止。",
+                    );
+                }
+            }
+            Some(kind) => {
+                let what = match kind {
+                    SaleKind::Rupies => "卖成金币",
+                    SaleKind::Vouchers => "换成万事屋抽奖券",
+                };
+                ui.text_colored(
+                    WARNING_COLOR,
+                    format!("确定把 {} 个因子{what}？无法撤销。", preview.picked.len()),
+                );
+                if ui.button("确定") {
+                    sigil_sale::sell(
+                        kind,
+                        preview.picked.iter().map(|sigil| sigil.instance).collect(),
+                    );
+                    state.confirm = None;
+                }
+                ui.same_line();
+                if ui.button("取消") {
+                    state.confirm = None;
+                }
+            }
+        }
+    }
+    if !interactive {
+        state.confirm = None;
+    }
+    if let Some(kind) = outcome.kind {
+        let unit = match kind {
+            SaleKind::Rupies => "金币",
+            SaleKind::Vouchers => "张奖券",
+        };
+        let text = if outcome.running {
+            format!(
+                "出售中：已卖出 {} 个，获得 {} {unit}",
+                outcome.sold, outcome.gained
+            )
+        } else {
+            format!("已卖出 {} 个，获得 {} {unit}", outcome.sold, outcome.gained)
+        };
+        ui.text_colored(ACTIVE_COLOR, text);
+        if outcome.capped {
+            ui.text_colored(WARNING_COLOR, format!("{unit}已达持有上限，剩下的没有出售"));
+        }
+    }
+}
+
+/// Which list of trait ids a rules tab edits.
+#[derive(Clone, Copy)]
+enum RuleList {
+    Main,
+    Sub,
+    Pair,
+    Single,
+}
+
+fn render_sigil_rules(ui: &Ui, config: &mut SigilSaleConfig, state: &mut SigilSaleState) {
+    let display = ui.io().display_size;
+    let default = [display[0] * 0.5 - 280.0, display[1] * 0.15];
+    let mut open = state.open;
+    ui.window("因子出售筛选###sigil_sale")
+        .position(
+            config.window_position.unwrap_or(default),
+            hudhook::imgui::Condition::FirstUseEver,
+        )
+        .size([560.0, 620.0], hudhook::imgui::Condition::FirstUseEver)
+        .opened(&mut open)
+        .bg_alpha(0.95)
+        .build(|| {
+            config.window_position = Some(ui.window_pos());
+            let summary = preview(&state.inventory, config);
+            ui.text(format!(
+                "背包 {} 个 · 符合条件 {} 个 · 已排除：锁定 {}、装备中 {}",
+                state.inventory.len(),
+                summary.picked.len(),
+                summary.locked,
+                summary.equipped
+            ));
+            ui.text_disabled("满足任意一条规则即出售；锁定和装备中的因子永远不会被选中。");
+            ui.checkbox("排除最高等级（Lv15）的因子", &mut config.keep_max_level);
+            ui.set_next_item_width(240.0);
+            ui.input_text("搜索技能（支持拼音/首字母）", &mut state.search)
+                .hint("如：攻击 / gongji / gj")
+                .build();
+
+            if let Some(_bar) = ui.tab_bar("##sigil_rules") {
+                if let Some(_tab) = ui.tab_item("按主技能") {
+                    ui.text_disabled("主技能是所选之一的因子会被出售。");
+                    render_trait_list(ui, config, state, RuleList::Main);
+                }
+                if let Some(_tab) = ui.tab_item("按副技能") {
+                    ui.text_disabled("副技能是所选之一的因子会被出售。");
+                    render_trait_list(ui, config, state, RuleList::Sub);
+                }
+                if let Some(_tab) = ui.tab_item("主副均在范围内") {
+                    ui.text_disabled(
+                        "主技能和副技能都在所选范围内的因子会被出售；没有副技能的只看主技能。",
+                    );
+                    render_trait_list(ui, config, state, RuleList::Pair);
+                }
+                if let Some(_tab) = ui.tab_item("单词条") {
+                    ui.text_disabled("只有一个技能、且是所选之一的因子会被出售。");
+                    ui.checkbox("包含主副词条相同的因子", &mut config.single_include_same);
+                    if ui.is_item_hovered() {
+                        ui.tooltip_text("例如「昏迷抗性 / 昏迷抗性」也按单词条处理。");
+                    }
+                    render_trait_list(ui, config, state, RuleList::Single);
+                }
+                if let Some(_tab) =
+                    ui.tab_item(format!("预览 ({})###preview", summary.picked.len()))
+                {
+                    render_sale_preview(ui, &summary.picked, state);
+                }
+            }
+        });
+    state.open = open;
+}
+
+/// The traits that occur in the inventory for this rule, with how many sigils have them, each
+/// with a checkbox.
+fn render_trait_list(
+    ui: &Ui,
+    config: &mut SigilSaleConfig,
+    state: &SigilSaleState,
+    list: RuleList,
+) {
+    let names = Names::get();
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for sigil in &state.inventory {
+        let single = sigil.single_trait(config.single_include_same);
+        let traits: &[Option<u32>] = match list {
+            RuleList::Main => &[Some(sigil.main)],
+            RuleList::Sub => &[sigil.sub],
+            RuleList::Pair => &[Some(sigil.main), sigil.sub],
+            RuleList::Single => &[single],
+        };
+        // A trait twice on one sigil counts the sigil once.
+        let mut seen = None;
+        for id in traits.iter().flatten() {
+            if seen != Some(*id) {
+                *counts.entry(*id).or_default() += 1;
+            }
+            seen = Some(*id);
+        }
+    }
+    let selected = match list {
+        RuleList::Main => &mut config.main_traits,
+        RuleList::Sub => &mut config.sub_traits,
+        RuleList::Pair => &mut config.pair_traits,
+        RuleList::Single => &mut config.single_traits,
+    };
+    // Chosen traits stay listed even when no sigil has them right now.
+    for id in selected.iter() {
+        counts.entry(*id).or_default();
+    }
+    let mut rows: Vec<(u32, String, usize)> = counts
+        .into_iter()
+        .map(|(id, count)| (id, names.trait_name(id), count))
+        .filter(|(_, name, _)| Names::name_matches(name, &state.search))
+        .collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+
+    ui.text(format!("已选 {} 项", selected.len()));
+    ui.same_line();
+    if ui.small_button("清空") {
+        selected.clear();
+    }
+    ui.child_window("##trait_rows").build(|| {
+        for (id, name, count) in rows {
+            let mut on = selected.contains(&id);
+            let icon = state.icon(id);
+            trait_marker(ui, icon);
+            if ui.is_item_hovered() {
+                ui.tooltip_text(icon.unwrap_or("?"));
+            }
+            ui.same_line();
+            if ui.checkbox(format!("{name} ({count})##{id:08x}"), &mut on) {
+                if on {
+                    selected.push(id);
+                } else {
+                    selected.retain(|chosen| *chosen != id);
+                }
+            }
+        }
+    });
+}
+
+fn render_sale_preview(ui: &Ui, picked: &[&Sigil], state: &SigilSaleState) {
+    let names = Names::get();
+    ui.child_window("##sale_preview").build(|| {
+        if picked.is_empty() {
+            ui.text_disabled("没有符合条件的因子。");
+        }
+        let trait_text = |id: u32, level: u32| {
+            trait_marker(ui, state.icon(id));
+            ui.same_line();
+            ui.align_text_to_frame_padding();
+            ui.text(format!("{} Lv{level}", names.trait_name(id)));
+        };
+        // Only the rows in view are drawn: the list can hold thousands.
+        let mut clipper = hudhook::imgui::ListClipper::new(picked.len() as i32)
+            .items_height(ui.frame_height_with_spacing())
+            .begin(ui);
+        while clipper.step() {
+            for index in clipper.display_start()..clipper.display_end() {
+                let sigil = picked[index as usize];
+                ui.align_text_to_frame_padding();
+                ui.text(format!(
+                    "{} Lv{}  ·",
+                    names.sigil_name(sigil.id),
+                    sigil.level
+                ));
+                ui.same_line();
+                trait_text(sigil.main, sigil.main_level);
+                if let Some(sub) = sigil.sub {
+                    ui.same_line();
+                    ui.text("/");
+                    ui.same_line();
+                    trait_text(sub, sigil.sub_level);
+                }
+            }
+        }
+    });
 }
 
 fn render_auto_repeat(ui: &Ui, interactive: bool, config: &mut PluginsConfig) {
@@ -117,11 +598,29 @@ fn render_treasure(ui: &Ui, interactive: bool, config: &mut PluginsConfig) {
     if interactive {
         ui.checkbox("自动打开任务中的宝箱", &mut config.open_treasure);
         if ui.is_item_hovered() {
-            ui.tooltip_text("任务地图里的宝箱出现后直接打开，不用走过去。仅单人游玩时生效。");
+            ui.tooltip_text(
+                "任务地图里的宝箱出现后直接打开，不用走过去。单人和联机都生效，只打开自己的宝箱。",
+            );
         }
     } else if config.open_treasure {
         ui.text_colored(ACTIVE_COLOR, "自动打开宝箱：开");
     } else {
         ui.text_disabled("自动打开宝箱：关");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trait_categories_come_from_icon_names() {
+        assert_eq!(trait_category("01_00"), Some(TraitCategory::Basic));
+        assert_eq!(trait_category("02_05"), Some(TraitCategory::Attack));
+        assert_eq!(trait_category("03_18"), Some(TraitCategory::Defense));
+        assert_eq!(trait_category("04_01"), Some(TraitCategory::Support));
+        assert_eq!(trait_category("05_00"), Some(TraitCategory::Special));
+        assert_eq!(trait_category("05_pl2900"), Some(TraitCategory::Character));
+        assert_eq!(trait_category("9"), None);
     }
 }

@@ -38,6 +38,8 @@ mod sba;
 pub mod statuses;
 pub mod terrain;
 pub mod timeline;
+pub mod sigil_sale;
+pub mod sigils;
 pub mod treasure;
 
 type GetEntityHashID0x58 = unsafe extern "system" fn(*const usize, *const u32) -> *const usize;
@@ -133,6 +135,14 @@ pub fn setup_hooks(tx: event::Tx) -> Result<()> {
         }
     }
 
+    match sigils::setup(&process).and_then(|()| sigil_sale::setup(&process)) {
+        Ok(()) => crate::diagnostics::note("sigil sale", "enabled"),
+        Err(error) => {
+            warn!("Sigil sale plugin unavailable: {error}");
+            crate::diagnostics::note("sigil sale", format!("unavailable: {error}"));
+        }
+    }
+
     match treasure::setup(&process) {
         Ok(()) => crate::diagnostics::note("treasure boxes", "enabled"),
         Err(error) => {
@@ -195,9 +205,9 @@ pub fn disable_detours() {
     off("RewardPageInput", &auto_repeat::RewardPageInput);
     off("CountdownSetup", &auto_repeat::CountdownSetup);
     off("CheckConditionUpdate", &auto_repeat::CheckConditionUpdate);
+    off("RetryCountCheckUpdate", &auto_repeat::RetryCountCheckUpdate);
     off("RewardControllerUpdate", &auto_repeat::RewardControllerUpdate);
-    off("TreasureBoxUpdate", &treasure::TreasureBoxUpdate);
-}
+    off("TreasureBoxUpdate", &treasure::TreasureBoxUpdate);}
 
 /// The injected hook can outlive the desktop app. When a new pipe client
 /// connects, allow the already-resolved actors to publish their identities

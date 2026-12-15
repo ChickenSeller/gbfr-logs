@@ -142,8 +142,10 @@ pub struct FontSet {
     pub description: String,
 }
 
-/// Arrows (U+2190-21FF) and geometric shapes (U+25A0-25FF), zero-terminated pairs.
-static SYMBOL_RANGES: &[u32] = &[0x2190, 0x21FF, 0x25A0, 0x25FF, 0];
+/// Greek (U+0370-03FF, the α/β/γ in trait names), letterlike symbols, number forms (Ⅰ-Ⅻ in
+/// sigil names) and arrows (U+2100-21FF), and geometric shapes (U+25A0-25FF), zero-terminated
+/// pairs.
+static SYMBOL_RANGES: &[u32] = &[0x0370, 0x03FF, 0x2100, 0x21FF, 0x25A0, 0x25FF, 0];
 
 impl FontSet {
     /// Loads `custom` (if any and valid) plus the system fallbacks. An unusable custom font
@@ -218,7 +220,8 @@ impl FontSet {
                 config: config(FontGlyphRanges::chinese_full()),
             });
         }
-        // Arrows and shapes used by the combat log (→, ▲, ◆), outside the CJK ranges.
+        // Greek letters, Roman numerals, and arrows and shapes used by the combat log (→, ▲,
+        // ◆), outside the CJK ranges.
         if let Some(symbols) = self.cjk.as_ref().or(self.base.as_ref()) {
             sources.push(FontSource::TtfData {
                 data: symbols,

@@ -47,6 +47,7 @@ static_detour! {
     pub(crate) static CountdownSetup: unsafe extern "system" fn(usize, usize, usize);
     pub(crate) static DoneConfirmStart: unsafe extern "system" fn(usize) -> usize;
     pub(crate) static CheckConditionUpdate: unsafe extern "system" fn(usize) -> usize;
+    pub(crate) static RetryCountCheckUpdate: unsafe extern "system" fn(usize) -> usize;
     pub(crate) static RewardControllerUpdate: unsafe extern "system" fn(usize, usize, usize, f32) -> usize;
 }
 
@@ -67,6 +68,9 @@ const COUNTDOWN_END_SIG: &str = "56 57 53 48 83 ec 30 48 8b 31 48 8b 0d ? ? ? ? 
 const BUTTON_ACTION: usize = 0x60;
 /// `ControllerResultReward` page state; 6 is the last page, waiting to continue.
 const REWARD_PAGE_STATE: usize = 0x560;
+/// Reward page byte that is 0 when its retry button does nothing (95 otherwise, game 2.1.1);
+/// seen with the sigil inventory full.
+const REWARD_RETRY_USABLE: usize = 0x7F5;
 const LAST_PAGE: u32 = 6;
 /// How recently the last page must have updated for a retry button to be pressed.
 const LAST_PAGE_FRESH: Duration = Duration::from_millis(500);
@@ -79,6 +83,10 @@ const SESSION_ONLINE: u32 = 3;
 const VALUATE_INPUT: &str = ".?AVResultValuateInput@action@fsm@ui@@";
 const RETRY_DIALOG: &str = ".?AVResultRetryDialog@action@fsm@ui@@";
 const CHECK_CONDITION: &str = ".?AVResultCheckCondition@condition@fsm@ui@@";
+/// Passes when the retries in a row reach a multiple of 10 (game 2.1.1 0x141D9E3A0, slot 5).
+const RETRY_COUNT_CHECK: &str = ".?AVResultRetryCountCheck@condition@fsm@ui@@";
+/// Behaviour-tree node result for "failed".
+const NODE_FAILED: usize = 3;
 const REWARD_CONTROLLER: &str = ".?AVControllerResultReward@component@ui@@";
 /// `ControllerResultReward` per-frame function that moves the reward list cursor (slot 31).
 const REWARD_CONTROLLER_SLOT: usize = 31;
@@ -209,7 +217,7 @@ pub fn setup(process: &Process) -> Result<()> {
         if let Some(confirm) = confirm {
             DoneConfirmStart.initialize(std::mem::transmute(confirm), |this| {
                 let result = DoneConfirmStart.call(this);
-                on_done_confirm();
+                on_done_confirm(this);
                 result
             })?;
             DoneConfirmStart.enable()?;
@@ -228,6 +236,25 @@ pub fn setup(process: &Process) -> Result<()> {
             })?;
             CheckConditionUpdate.enable()?;
         }
+    }
+    // Every 10th retry in a row (game 2.1.1) this check passes: the game cancels the reservation
+    // and asks "continue this quest?" with "no" selected. While the plugin is on it fails, as on
+    // any other retry.
+    match vtable_function(process, RETRY_COUNT_CHECK, false, 5) {
+        Ok(count_check) => unsafe {
+            RetryCountCheckUpdate.initialize(std::mem::transmute(count_check), |this| {
+                let result = RetryCountCheckUpdate.call(this);
+                if active() && result != NODE_FAILED {
+                    probe_once(this, || {
+                        format!("skipped the game's retry count check {this:#x} ({result})")
+                    });
+                    return NODE_FAILED;
+                }
+                result
+            })?;
+            RetryCountCheckUpdate.enable()?;
+        },
+        Err(e) => warn!("Auto repeat: retry count check not found, stops every 10 retries: {e}"),
     }
     if let Ok(controller) =
         vtable_function(process, REWARD_CONTROLLER, false, REWARD_CONTROLLER_SLOT)
@@ -276,6 +303,8 @@ fn vtable_function(process: &Process, class: &str, component: bool, slot: usize)
 }
 
 fn input_pressed(device: u32, action: u32, edge: u32, filter: usize) -> usize {
+    // The game asks this on its own thread every frame: a sigil sale runs its batches here.
+    super::sigil_sale::tick();
     let pressed = unsafe { InputPressed.call(device, action, edge, filter) };
     probe_input(action, edge, pressed & 0xFF != 0);
     if action == ACTION_RETRY && WANTED.with(Cell::get) == ACTION_RETRY {
@@ -284,6 +313,9 @@ fn input_pressed(device: u32, action: u32, edge: u32, filter: usize) -> usize {
         TOGGLED_NODE.store(node, Ordering::Relaxed);
         CLICKS.fetch_add(1, Ordering::Relaxed);
         info!("Auto repeat: toggling retry on node {node:#x}");
+        if let Ok(mut at) = TOGGLED_AT.lock() {
+            *at = Some(Instant::now());
+        }
         return 1;
     }
     if action == ACTION_RETRY {
@@ -317,13 +349,50 @@ fn input_pressed(device: u32, action: u32, edge: u32, filter: usize) -> usize {
 static CONTINUED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static CONFIRM_FROM: Mutex<Option<Instant>> = Mutex::new(None);
 
-fn on_done_confirm() {
-    let continued = CONTINUED_AT
-        .lock()
+/// The dialog's message name, a `std::string` at +48.
+fn dialog_message(this: usize) -> Option<String> {
+    let len = super::read_process_value::<usize>((this + 64) as *const usize)?;
+    let cap = super::read_process_value::<usize>((this + 72) as *const usize)?;
+    if len > 128 {
+        return None;
+    }
+    let text = if cap < 16 {
+        this + 48
+    } else {
+        super::read_process_value::<usize>((this + 48) as *const usize)?
+    };
+    let bytes = (0..len)
+        .map(|i| super::read_process_value::<u8>((text + i) as *const u8))
+        .collect::<Option<Vec<u8>>>()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// When the plugin last reserved retry on the retry node.
+static TOGGLED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn recent(at: &Mutex<Option<Instant>>) -> bool {
+    at.lock()
         .ok()
         .and_then(|at| *at)
-        .is_some_and(|at| at.elapsed() < CONFIRM_WINDOW);
-    info!("Auto repeat: leave dialog opened (after our continue: {continued})");
+        .is_some_and(|at| at.elapsed() < CONFIRM_WINDOW)
+}
+
+fn on_done_confirm(this: usize) {
+    let mut continued = recent(&CONTINUED_AT);
+    // With the sigils full, reserving retry leads straight to the leave dialog (the "retry with
+    // the inventory full" condition passes) without the continue step: that counts as
+    // continuing.
+    let reserved =
+        !continued && recent(&TOGGLED_AT) && active() && !FINISHING.load(Ordering::Relaxed);
+    info!(
+        "Auto repeat: leave dialog {:?} opened (after our continue: {continued}, right after our retry reservation: {reserved})",
+        dialog_message(this)
+    );
+    if reserved {
+        RESERVED.store(true, Ordering::Relaxed);
+        count_retry();
+        continued = true;
+    }
     if continued && !online() {
         if let Ok(mut from) = CONFIRM_FROM.lock() {
             *from = Some(Instant::now());
@@ -626,27 +695,50 @@ fn reward_page_input(this: usize) -> usize {
     {
         finish();
     }
+    if state == Some(LAST_PAGE)
+        && active()
+        && !FINISHING.load(Ordering::Relaxed)
+        && CARRIED.load(Ordering::Relaxed)
+        && RESULT_PENDING.load(Ordering::Relaxed)
+        && super::read_process_value::<u8>((this + REWARD_RETRY_USABLE) as *const u8) == Some(0)
+    {
+        // Some result screens leave the retry button unusable (0 here, 95 otherwise) while the
+        // previous quest's reservation still holds: the countdown running out starts the quest
+        // again, so end it now.
+        if end_countdown() {
+            info!("Auto repeat: retry button unusable, retry carried over; ended the countdown");
+            count_retry();
+        }
+    }
     unsafe { RewardPageInput.call(this) }
 }
 
-/// Retry is off on the last page: end the countdown now, which leaves the result screen the way
-/// it running out does, and stop.
-fn finish() {
+/// Ends this result screen's countdown, the way it running out does. False when the countdown
+/// is not this result screen's: started after the plugin left the previous one, and recently.
+fn end_countdown() -> bool {
     let owner = COUNTDOWN_OWNER.load(Ordering::Relaxed);
     let end = COUNTDOWN_END.load(Ordering::Relaxed);
-    // The countdown must be this result screen's: started after the plugin left the previous
-    // one, and recently.
     let started = COUNTDOWN_AT.lock().ok().and_then(|at| *at);
     let left_previous = CONTINUED_AT.lock().ok().and_then(|at| *at);
     let current = started.is_some_and(|started| {
         started.elapsed() < COUNTDOWN_FRESH && left_previous.map_or(true, |left| started > left)
     });
-    if owner == 0 || end == 0 || !current || !FINISHING.swap(false, Ordering::Relaxed) {
-        return;
+    if owner == 0 || end == 0 || !current {
+        return false;
     }
     let end: unsafe extern "system" fn(*const usize) -> usize = unsafe { std::mem::transmute(end) };
     unsafe { end(&owner) };
-    info!("Auto repeat: ended the countdown to leave the result screen ({owner:#x})");
+    true
+}
+
+/// Retry is off on the last page: end the countdown now, which leaves the result screen the way
+/// it running out does, and stop.
+fn finish() {
+    if !FINISHING.load(Ordering::Relaxed) || !end_countdown() {
+        return;
+    }
+    FINISHING.store(false, Ordering::Relaxed);
+    info!("Auto repeat: ended the countdown to leave the result screen");
     CARRIED.store(false, Ordering::Relaxed);
     stop(StopReason::from_u8(FINISH_REASON.load(Ordering::Relaxed)));
 }
