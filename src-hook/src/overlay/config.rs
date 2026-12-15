@@ -128,7 +128,8 @@ impl OverlayConfig {
 pub struct PluginsConfig {
     pub position: Option<[f32; 2]>,
     pub auto_repeat: AutoRepeatConfig,
-    /// Opens the quest's treasure boxes without walking up to them (solo only).
+    /// Opens the quest's treasure boxes without walking up to them (solo and online; only the
+    /// player's own share).
     pub open_treasure: bool,
     pub sigil_sale: SigilSaleConfig,
 }
