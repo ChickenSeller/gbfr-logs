@@ -18,6 +18,7 @@ use self::{damage::OnProcessDamageHook, player::OnLoadPlayerIdentityHook, quest:
 
 pub mod actions;
 mod area;
+pub mod assist_unlock;
 pub mod auto_repeat;
 pub mod body_collision;
 pub mod boss_trace;
@@ -35,11 +36,11 @@ pub mod player;
 mod quest;
 pub mod rtti;
 mod sba;
+pub mod sigil_sale;
+pub mod sigils;
 pub mod statuses;
 pub mod terrain;
 pub mod timeline;
-pub mod sigil_sale;
-pub mod sigils;
 pub mod treasure;
 
 type GetEntityHashID0x58 = unsafe extern "system" fn(*const usize, *const u32) -> *const usize;
@@ -151,6 +152,14 @@ pub fn setup_hooks(tx: event::Tx) -> Result<()> {
         }
     }
 
+    match assist_unlock::setup(&process) {
+        Ok(()) => crate::diagnostics::note("assist unlock", "enabled"),
+        Err(error) => {
+            warn!("Assist unlock plugin unavailable: {error}");
+            crate::diagnostics::note("assist unlock", format!("unavailable: {error}"));
+        }
+    }
+
     // This hooks the actual reward/result setup rather than the generic result
     // input operation, which is also reused by fall recovery and boss mechanics.
     match OnBattleEndHook::new(tx).setup(&process) {
@@ -206,8 +215,13 @@ pub fn disable_detours() {
     off("CountdownSetup", &auto_repeat::CountdownSetup);
     off("CheckConditionUpdate", &auto_repeat::CheckConditionUpdate);
     off("RetryCountCheckUpdate", &auto_repeat::RetryCountCheckUpdate);
-    off("RewardControllerUpdate", &auto_repeat::RewardControllerUpdate);
-    off("TreasureBoxUpdate", &treasure::TreasureBoxUpdate);}
+    off(
+        "RewardControllerUpdate",
+        &auto_repeat::RewardControllerUpdate,
+    );
+    off("TreasureBoxUpdate", &treasure::TreasureBoxUpdate);
+    off("AssistAllowed", &assist_unlock::AssistAllowed);
+}
 
 /// The injected hook can outlive the desktop app. When a new pipe client
 /// connects, allow the already-resolved actors to publish their identities

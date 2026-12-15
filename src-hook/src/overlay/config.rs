@@ -132,6 +132,8 @@ pub struct PluginsConfig {
     /// player's own share).
     pub open_treasure: bool,
     pub sigil_sale: SigilSaleConfig,
+    /// Lets the game's auto and assist battle work in quests that forbid them (solo only).
+    pub unlock_assist: bool,
 }
 
 impl Default for PluginsConfig {
@@ -141,6 +143,7 @@ impl Default for PluginsConfig {
             auto_repeat: AutoRepeatConfig::default(),
             open_treasure: false,
             sigil_sale: SigilSaleConfig::default(),
+            unlock_assist: false,
         }
     }
 }

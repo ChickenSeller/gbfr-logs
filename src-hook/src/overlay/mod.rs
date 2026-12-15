@@ -790,6 +790,7 @@ impl ImguiRenderLoop for OverlayRenderLoop {
         let repeat = &self.config.plugins.auto_repeat;
         crate::hooks::auto_repeat::set_options(repeat.limit_count.then_some(repeat.count));
         crate::hooks::treasure::set_enabled(self.config.plugins.open_treasure);
+        crate::hooks::assist_unlock::set_enabled(self.config.plugins.unlock_assist);
         if self.config.show_plugins {
             self.plugins
                 .render(ui, self.menu_open, &mut self.config.plugins);

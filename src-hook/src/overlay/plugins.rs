@@ -245,6 +245,8 @@ impl PluginsWindow {
                 ui.separator();
                 render_treasure(ui, interactive, config);
                 ui.separator();
+                render_assist_unlock(ui, interactive, config);
+                ui.separator();
                 render_sigil_sale(ui, interactive, config, &mut self.sigil_sale);
                 window_size = ui.window_size();
                 if interactive {
@@ -822,6 +824,26 @@ fn render_auto_repeat(ui: &Ui, interactive: bool, config: &mut PluginsConfig) {
     }
     if !interactive {
         ui.text_disabled("打开菜单后可修改");
+    }
+}
+
+fn render_assist_unlock(ui: &Ui, interactive: bool, config: &mut PluginsConfig) {
+    ui.text("托管/辅助战斗");
+    if !crate::hooks::assist_unlock::installed() {
+        ui.text_colored(WARNING_COLOR, "当前游戏版本不支持");
+        return;
+    }
+    if interactive {
+        ui.checkbox("解除托管/辅助战斗限制", &mut config.unlock_assist);
+        if ui.is_item_hovered() {
+            ui.tooltip_text(
+                "在禁止托管/辅助战斗的任务（如无尽挑战）中，也按你在设置里选的托管/辅助模式战斗。\n剧情任务不受影响；仅单人游玩时生效。\n在任务开始前打开；任务中打开后，在设置里切换一次托管/辅助模式即可生效。",
+            );
+        }
+    } else if config.unlock_assist {
+        ui.text_colored(ACTIVE_COLOR, "解除托管/辅助限制：开");
+    } else {
+        ui.text_disabled("解除托管/辅助限制：关");
     }
 }
 
