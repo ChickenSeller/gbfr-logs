@@ -11,7 +11,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use log::info;
+use log::{debug, info};
 
 use super::read_process_value;
 
@@ -468,7 +468,7 @@ fn track(
         .then(|| break_parts_component(instance))
         .flatten();
     let parts = current_parts(instance, &part_offsets, break_parts, &[]);
-    info!(
+    debug!(
         "Enemy {type_hash:#x} (class {}): {} part record(s) {}, ExEmBreakParts {}",
         class.map_or("?".into(), |class| format!("Em{class:04X}")),
         parts.len(),
@@ -550,7 +550,7 @@ pub fn describe_target_once(instance: usize, type_hash: u32) {
         return;
     }
     seen.push((class.clone(), type_hash));
-    info!(
+    debug!(
         "Damaged object {class} type {type_hash:#x}: +0x160 {:?} +0x168 {:?}",
         read_process_value::<i64>((instance + HP_OFFSET) as *const i64),
         read_process_value::<i64>((instance + MAX_HP_OFFSET) as *const i64)

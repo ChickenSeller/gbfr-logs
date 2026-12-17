@@ -213,7 +213,7 @@ fn log_icons(icons: &HashMap<u32, Option<String>>) {
     }
     for (icon, mut traits) in groups {
         traits.sort();
-        log::info!("Sigil trait icon {icon}: {}", traits.join("、"));
+        log::debug!("Sigil trait icon {icon}: {}", traits.join("、"));
     }
 }
 

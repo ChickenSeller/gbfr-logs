@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use log::info;
+use log::{debug, info};
 use protocol::{Message, StatusEvent};
 
 use super::read_process_value;
@@ -93,7 +93,7 @@ pub fn track(instance: usize, actor_index: u32, actor_type: u32) {
     if actors.len() >= MAX_TRACKED_ACTORS {
         actors.remove(0);
     }
-    info!("Tracking statuses of actor {actor_index} ({actor_type:#x})");
+    debug!("Tracking statuses of actor {actor_index} ({actor_type:#x})");
     actors.push(TrackedActor {
         instance,
         actor_index,
@@ -534,6 +534,6 @@ fn log_action_changes() {
         } else {
             ""
         };
-        info!("Party member {index} action {action:#x} {name}{grabbed}");
+        debug!("Party member {index} action {action:#x} {name}{grabbed}");
     }
 }
