@@ -216,6 +216,9 @@ pub fn disable_detours() {
     off("CountdownSetup", &auto_repeat::CountdownSetup);
     off("CheckConditionUpdate", &auto_repeat::CheckConditionUpdate);
     off("RetryCountCheckUpdate", &auto_repeat::RetryCountCheckUpdate);
+    off("ItemOverPopupUpdate", &auto_repeat::ItemOverPopupUpdate);
+    off("ListUpdate", &auto_repeat::ListUpdate);
+    off("CountdownEnd", &auto_repeat::CountdownEnd);
     off(
         "RewardControllerUpdate",
         &auto_repeat::RewardControllerUpdate,
