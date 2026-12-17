@@ -296,7 +296,35 @@ unsafe fn device_kind(device: *mut c_void) -> DeviceKind {
     }
 }
 
+/// DirectInput scan codes of W, A, S, D (the default move keys), in `steer_keys` bit order.
+const MOVE_KEYS: [usize; 4] = [0x11, 0x1E, 0x1F, 0x20];
+/// Size of a keyboard's `GetDeviceState` buffer.
+const KEYBOARD_STATE: u32 = 256;
+
+/// Experiment: holds the move keys the AI steering asks for when no pad is connected, unless the
+/// player holds a move key.
+fn steer_keyboard(device: *mut c_void, size: u32, data: *mut c_void) {
+    let Some(keys) = super::gamepad::steer_keys() else {
+        return;
+    };
+    if size != KEYBOARD_STATE || unsafe { device_kind(device) } != DeviceKind::Keyboard {
+        return;
+    }
+    let state = unsafe { std::slice::from_raw_parts_mut(data as *mut u8, size as usize) };
+    if MOVE_KEYS.iter().any(|key| state[*key] & 0x80 != 0) {
+        return;
+    }
+    for (bit, key) in MOVE_KEYS.iter().enumerate() {
+        if keys & (1 << bit) != 0 {
+            state[*key] = 0x80;
+        }
+    }
+}
+
 fn filter_state(device: *mut c_void, size: u32, data: *mut c_void, result: HRESULT) -> HRESULT {
+    if result.is_ok() && !data.is_null() && !BLOCKED.load(Ordering::Relaxed) {
+        steer_keyboard(device, size, data);
+    }
     if !BLOCKED.load(Ordering::Relaxed) || result.is_err() || data.is_null() {
         return result;
     }

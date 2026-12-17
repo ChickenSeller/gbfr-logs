@@ -17,6 +17,7 @@ use crate::{event, process::Process};
 use self::{damage::OnProcessDamageHook, player::OnLoadPlayerIdentityHook, quest::OnBattleEndHook};
 
 pub mod actions;
+pub mod enhanced_ai;
 mod area;
 pub mod assist_unlock;
 pub mod auto_repeat;

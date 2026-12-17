@@ -247,6 +247,8 @@ impl PluginsWindow {
                 ui.separator();
                 render_assist_unlock(ui, interactive, config);
                 ui.separator();
+                render_enhanced_ai(ui, interactive, config);
+                ui.separator();
                 render_sigil_sale(ui, interactive, config, &mut self.sigil_sale);
                 window_size = ui.window_size();
                 if interactive {
@@ -844,6 +846,22 @@ fn render_assist_unlock(ui: &Ui, interactive: bool, config: &mut PluginsConfig) 
         ui.text_colored(ACTIVE_COLOR, "解除托管/辅助限制：开");
     } else {
         ui.text_disabled("解除托管/辅助限制：关");
+    }
+}
+
+fn render_enhanced_ai(ui: &Ui, interactive: bool, config: &mut PluginsConfig) {
+    ui.text("增强AI");
+    if interactive {
+        ui.checkbox("全自动时自动靠近敌人", &mut config.enhanced_ai);
+        if ui.is_item_hovered() {
+            ui.tooltip_text(
+                "全自动战斗时，角色离目标太远（20 米以上）会原地发呆。\n开启后会自动朝目标移动，靠近到 12 米以内再交还给全自动。\n连着手柄时推左摇杆，否则按 WASD；你自己推摇杆或按移动键时以你为准。",
+            );
+        }
+    } else if config.enhanced_ai {
+        ui.text_colored(ACTIVE_COLOR, "增强AI：开");
+    } else {
+        ui.text_disabled("增强AI：关");
     }
 }
 

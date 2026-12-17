@@ -123,6 +123,12 @@ fn camera_address(game_base: usize) -> Option<usize> {
         found.first().copied()
     })
 }
+/// The game camera's eye and look-at target, for steering toward a point on screen terms.
+pub(crate) fn camera_eye_target() -> Option<(Vec3, Vec3)> {
+    let camera = camera_address(crate::hooks::rtti::game_base()?)?;
+    Some((read_vec3(camera + CAMERA_EYE)?, read_vec3(camera + CAMERA_TARGET)?))
+}
+
 fn read_vec3(address: usize) -> Option<Vec3> {
     let v = [
         read_value::<f32>(address as *const f32)?,

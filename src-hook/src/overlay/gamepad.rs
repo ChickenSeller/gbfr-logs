@@ -43,6 +43,82 @@ fn game_blocked() -> bool {
     now_ms() < BLOCK_UNTIL.load(Ordering::Relaxed)
 }
 
+/// Experiment: the left stick the game is handed (x, y packed), until then (ms since `EPOCH`).
+static STEER: AtomicU64 = AtomicU64::new(0);
+static STEER_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// A real stick past this is the player's own input, which wins.
+const OWN_STICK: i32 = 8000;
+
+/// Holds the game's left stick at (x, y) for the next moment; call again to keep it.
+pub fn steer(x: i16, y: i16, for_ms: u64) {
+    STEER.store(((x as u16 as u64) << 16) | y as u16 as u64, Ordering::Relaxed);
+    STEER_UNTIL.store(now_ms() + for_ms, Ordering::Relaxed);
+}
+
+/// Stops steering at once.
+pub fn stop_steering() {
+    STEER_UNTIL.store(0, Ordering::Relaxed);
+}
+
+/// When a pad last answered as connected (ms since `EPOCH`); 0 when never.
+static PAD_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Without a pad answering this recently, steering goes to the keyboard instead.
+const PAD_RECENT_MS: u64 = 1000;
+
+/// Which device steering goes through now.
+pub fn steer_via() -> &'static str {
+    let seen = PAD_SEEN.load(Ordering::Relaxed);
+    if seen != 0 && now_ms().saturating_sub(seen) < PAD_RECENT_MS {
+        "pad"
+    } else {
+        "keyboard"
+    }
+}
+
+/// Keyboard steering (no pad connected): which of W, A, S, D to hold, as bits 0..3, or `None`.
+pub fn steer_keys() -> Option<u8> {
+    let now = now_ms();
+    if now >= STEER_UNTIL.load(Ordering::Relaxed) {
+        return None;
+    }
+    let seen = PAD_SEEN.load(Ordering::Relaxed);
+    if seen != 0 && now.saturating_sub(seen) < PAD_RECENT_MS {
+        return None;
+    }
+    let packed = STEER.load(Ordering::Relaxed);
+    let (x, y) = ((packed >> 16) as u16 as i16 as i32, packed as u16 as i16 as i32);
+    // Eight directions: a component past sin 22.5° of full tilt holds its key.
+    const ON: i32 = 12_000;
+    let mut keys = 0;
+    if y > ON {
+        keys |= 1; // W
+    }
+    if x < -ON {
+        keys |= 2; // A
+    }
+    if y < -ON {
+        keys |= 4; // S
+    }
+    if x > ON {
+        keys |= 8; // D
+    }
+    Some(keys)
+}
+
+fn apply_steer(state: &mut XINPUT_STATE) {
+    if now_ms() >= STEER_UNTIL.load(Ordering::Relaxed) {
+        return;
+    }
+    let pad = &mut state.Gamepad;
+    let own = (pad.sThumbLX as i32).abs().max((pad.sThumbLY as i32).abs());
+    if own > OWN_STICK {
+        return;
+    }
+    let packed = STEER.load(Ordering::Relaxed);
+    pad.sThumbLX = (packed >> 16) as u16 as i16;
+    pad.sThumbLY = packed as u16 as i16;
+}
+
 pub fn install() -> Result<()> {
     unsafe {
         let module = GetModuleHandleA(s!("xinput9_1_0.dll"))
@@ -54,6 +130,9 @@ pub fn install() -> Result<()> {
                 let result = XInputGetStateHook.call(pad, state);
                 if result == 0 && !state.is_null() && game_blocked() {
                     (*state).Gamepad = Default::default();
+                } else if result == 0 && !state.is_null() {
+                    PAD_SEEN.store(now_ms().max(1), Ordering::Relaxed);
+                    apply_steer(&mut *state);
                 }
                 result
             })?

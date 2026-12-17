@@ -134,6 +134,8 @@ pub struct PluginsConfig {
     pub sigil_sale: SigilSaleConfig,
     /// Lets the game's auto and assist battle work in quests that forbid them (solo only).
     pub unlock_assist: bool,
+    /// In full auto, walks the player's character back to its target when it is far (增强AI).
+    pub enhanced_ai: bool,
 }
 
 impl Default for PluginsConfig {
@@ -144,6 +146,7 @@ impl Default for PluginsConfig {
             open_treasure: false,
             sigil_sale: SigilSaleConfig::default(),
             unlock_assist: false,
+            enhanced_ai: false,
         }
     }
 }

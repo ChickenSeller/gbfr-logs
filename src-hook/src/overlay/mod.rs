@@ -18,12 +18,12 @@ mod combat_log;
 mod config;
 mod cursor;
 mod damage_taken;
-mod debug_view;
+pub(crate) mod debug_view;
 mod dinput;
 mod enemy_hp;
 mod feed;
 mod fonts;
-mod gamepad;
+pub(crate) mod gamepad;
 mod hotkey;
 mod keyboard;
 mod message_loop;
@@ -717,6 +717,7 @@ impl ImguiRenderLoop for OverlayRenderLoop {
 
     fn render(&mut self, ui: &mut imgui::Ui) {
         feed::refresh(&mut self.snapshot);
+        crate::hooks::enhanced_ai::tick();
 
         // Another resolution than the windows were laid out for: scale their positions and sizes
         // (saved with the rest of the settings) and place them again.
@@ -791,6 +792,7 @@ impl ImguiRenderLoop for OverlayRenderLoop {
         crate::hooks::auto_repeat::set_options(repeat.limit_count.then_some(repeat.count));
         crate::hooks::treasure::set_enabled(self.config.plugins.open_treasure);
         crate::hooks::assist_unlock::set_enabled(self.config.plugins.unlock_assist);
+        crate::hooks::enhanced_ai::set_enabled(self.config.plugins.enhanced_ai);
         if self.config.show_plugins {
             self.plugins
                 .render(ui, self.menu_open, &mut self.config.plugins);
