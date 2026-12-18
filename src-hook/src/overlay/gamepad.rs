@@ -46,8 +46,10 @@ fn game_blocked() -> bool {
 /// Experiment: the left stick the game is handed (x, y packed), until then (ms since `EPOCH`).
 static STEER: AtomicU64 = AtomicU64::new(0);
 static STEER_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// A real stick past this is the player's own input, which wins.
-const OWN_STICK: i32 = 8000;
+/// A real stick past this is the player's own input, which wins. Half tilt: a worn stick can
+/// rest past a quarter (8609 seen) and the game ignores it, so a lower bound would leave the
+/// steer out while nothing moves the character.
+const OWN_STICK: i32 = 16000;
 
 /// Holds the game's left stick at (x, y) for the next moment; call again to keep it.
 pub fn steer(x: i16, y: i16, for_ms: u64) {

@@ -153,6 +153,14 @@ pub fn setup_hooks(tx: event::Tx) -> Result<()> {
         }
     }
 
+    match enhanced_ai::setup(&process) {
+        Ok(()) => crate::diagnostics::note("enhanced AI in the background", "enabled"),
+        Err(error) => {
+            warn!("Enhanced AI walks only with the game in the foreground: {error}");
+            crate::diagnostics::note("enhanced AI in the background", format!("unavailable: {error}"));
+        }
+    }
+
     match assist_unlock::setup(&process) {
         Ok(()) => crate::diagnostics::note("assist unlock", "enabled"),
         Err(error) => {
@@ -223,6 +231,7 @@ pub fn disable_detours() {
     );
     off("TreasureBoxUpdate", &treasure::TreasureBoxUpdate);
     off("AssistAllowed", &assist_unlock::AssistAllowed);
+    enhanced_ai::restore();
 }
 
 /// The injected hook can outlive the desktop app. When a new pipe client
