@@ -1020,6 +1020,9 @@ fn reward_page_input(this: usize) -> usize {
         if end_countdown() {
             info!("Auto repeat: retry button unusable, retry carried over; ended the countdown");
             count_retry();
+            // Leaving with the carried reservation: a press on the retry button now would toggle
+            // it off, and the quest would end in town.
+            RETRY_PRESSED.store(true, Ordering::Relaxed);
         }
     }
     unsafe { RewardPageInput.call(this) }
