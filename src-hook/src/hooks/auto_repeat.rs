@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use log::{info, warn};
+use log::{debug, info, warn};
 use retour::static_detour;
 
 use crate::process::Process;
@@ -66,9 +66,19 @@ const COUNTDOWN_END_SIG: &str = "56 57 53 48 83 ec 30 48 8b 31 48 8b 0d ? ? ? ? 
 const BUTTON_ACTION: usize = 0x60;
 /// `ControllerResultReward` page state; 6 is the last page, waiting to continue.
 const REWARD_PAGE_STATE: usize = 0x560;
-/// Reward page byte that is 0 when its retry button does nothing (95 otherwise, game 2.1.1);
-/// seen with the sigil inventory full.
-const REWARD_RETRY_USABLE: usize = 0x7F5;
+/// The reward page keeps each player's retry state in an `unordered_map<u32 player, state>`
+/// (game 2.1.1: the retry dialog writes it through 0x143177C60, the retry button's press reads
+/// it). Offline the player key is 0. Map fields: end node +0x808, buckets +0x818, bucket mask
+/// +0x830; a node holds its key at +0x10 and "retry reserved" at +0x15.
+const RETRY_MAP_END: usize = 0x808;
+const RETRY_MAP_BUCKETS: usize = 0x818;
+const RETRY_MAP_MASK: usize = 0x830;
+const RETRY_NODE_PREVIOUS: usize = 0x8;
+const RETRY_NODE_KEY: usize = 0x10;
+const RETRY_NODE_RESERVED: usize = 0x15;
+/// The reward page last seen on its last page.
+static REWARD_PAGE: AtomicUsize = AtomicUsize::new(0);
+static RETRY_STATE_LOGGED: AtomicBool = AtomicBool::new(false);
 const LAST_PAGE: u32 = 6;
 /// How recently the last page must have updated for a retry button to be pressed.
 const LAST_PAGE_FRESH: Duration = Duration::from_millis(500);
@@ -891,6 +901,7 @@ fn ui_button_update(this: usize, a: usize, b: usize) -> usize {
         || RESERVED.load(Ordering::Relaxed)
         || !on_last_page()
         || !is_retry()
+        || (!FINISHING.load(Ordering::Relaxed) && retry_reserved() == Some(true))
     {
         return call(this);
     }
@@ -921,7 +932,7 @@ fn ui_button_update(this: usize, a: usize, b: usize) -> usize {
         if let Some(reason) = reason {
             FINISHING.store(true, Ordering::Relaxed);
             FINISH_REASON.store(reason as u8, Ordering::Relaxed);
-            let carried = CARRIED.load(Ordering::Relaxed);
+            let carried = retry_reserved().unwrap_or(CARRIED.load(Ordering::Relaxed));
             info!("Auto repeat: finishing ({reason:?}), retry carried over: {carried}");
             if !carried {
                 // Nothing to cancel; just leave.
@@ -949,7 +960,10 @@ fn ui_button_update(this: usize, a: usize, b: usize) -> usize {
             if let Ok(mut click) = CLICK.lock() {
                 *click = Some(queries);
             }
-            info!("Auto repeat: pressed the retry button {this:#x} ({queries} questions)");
+            info!(
+                "Auto repeat: pressed the retry button {this:#x} ({queries} questions, reserved before: {:?})",
+                retry_reserved()
+            );
         }
         Some(_) => {
             RETRY_PRESSED.store(true, Ordering::Relaxed);
@@ -996,8 +1010,12 @@ fn button_callback(this: usize, offset: usize) -> Option<usize> {
 fn reward_page_input(this: usize) -> usize {
     let state = super::read_process_value::<u32>((this + REWARD_PAGE_STATE) as *const u32);
     if state == Some(LAST_PAGE) {
+        REWARD_PAGE.store(this, Ordering::Relaxed);
         if let Ok(mut at) = LAST_PAGE_AT.lock() {
             *at = Some(Instant::now());
+        }
+        if active() && !RETRY_STATE_LOGGED.swap(true, Ordering::Relaxed) {
+            debug!("Auto repeat: last page, retry reserved: {:?}", retry_state(this, 0));
         }
     }
     if state == Some(LAST_PAGE)
@@ -1010,22 +1028,59 @@ fn reward_page_input(this: usize) -> usize {
     if state == Some(LAST_PAGE)
         && active()
         && !FINISHING.load(Ordering::Relaxed)
-        && CARRIED.load(Ordering::Relaxed)
         && RESULT_PENDING.load(Ordering::Relaxed)
-        && super::read_process_value::<u8>((this + REWARD_RETRY_USABLE) as *const u8) == Some(0)
+        && !RETRY_PRESSED.load(Ordering::Relaxed)
+        && CLICK.lock().ok().is_some_and(|click| click.is_none())
+        && retry_reserved() == Some(true)
     {
-        // Some result screens leave the retry button unusable (0 here, 95 otherwise) while the
-        // previous quest's reservation still holds: the countdown running out starts the quest
-        // again, so end it now.
+        // The previous quest's reservation still holds: the countdown running out starts the
+        // quest again, so end it now. Pressing retry would cancel it.
         if end_countdown() {
-            info!("Auto repeat: retry button unusable, retry carried over; ended the countdown");
+            info!("Auto repeat: retry already reserved; ended the countdown");
             count_retry();
-            // Leaving with the carried reservation: a press on the retry button now would toggle
-            // it off, and the quest would end in town.
             RETRY_PRESSED.store(true, Ordering::Relaxed);
         }
     }
     unsafe { RewardPageInput.call(this) }
+}
+
+/// Whether retry is reserved for the player on the reward page now on its last page.
+fn retry_reserved() -> Option<bool> {
+    if !on_last_page() {
+        return None;
+    }
+    let page = REWARD_PAGE.load(Ordering::Relaxed);
+    if page == 0 {
+        return None;
+    }
+    retry_state(page, 0)
+}
+
+fn retry_state(page: usize, player: u32) -> Option<bool> {
+    let read = |address: usize| super::read_process_value::<usize>(address as *const usize);
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    for byte in player.to_le_bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    let index = (hash & read(page + RETRY_MAP_MASK)? as u64) as usize;
+    let bucket = read(page + RETRY_MAP_BUCKETS)? + 16 * index;
+    let first = read(bucket)?;
+    let end = read(page + RETRY_MAP_END)?;
+    let mut node = read(bucket + 8)?;
+    if node == end || node == 0 {
+        return None;
+    }
+    for _ in 0..64 {
+        if super::read_process_value::<u32>((node + RETRY_NODE_KEY) as *const u32) == Some(player) {
+            return super::read_process_value::<u8>((node + RETRY_NODE_RESERVED) as *const u8)
+                .map(|reserved| reserved != 0);
+        }
+        if node == first {
+            return None;
+        }
+        node = read(node + RETRY_NODE_PREVIOUS)?;
+    }
+    None
 }
 
 /// Ends this result screen's countdown, the way it running out does. False when the countdown
@@ -1061,6 +1116,7 @@ fn finish() {
 /// Forgets the previous result screen's retry.
 fn new_result_screen() {
     RESULT_PENDING.store(true, Ordering::Relaxed);
+    RETRY_STATE_LOGGED.store(false, Ordering::Relaxed);
     RETRY_PRESSED.store(false, Ordering::Relaxed);
     RESERVED.store(false, Ordering::Relaxed);
     CANCELLED.store(false, Ordering::Relaxed);
