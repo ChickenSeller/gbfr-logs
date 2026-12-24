@@ -107,15 +107,43 @@ pub fn steer_keys() -> Option<u8> {
     Some(keys)
 }
 
+/// DIAGNOSTIC: what became of the steering since the last [`take_steer_stats`]: the game's pad
+/// reads while steering, the ones steered, the ones left to the player's own stick, the ones
+/// blanked for the overlay menu, and how often the packet number changed.
+static READS: AtomicU64 = AtomicU64::new(0);
+static STEERED: AtomicU64 = AtomicU64::new(0);
+static OWN: AtomicU64 = AtomicU64::new(0);
+static BLANKED: AtomicU64 = AtomicU64::new(0);
+static PACKETS: AtomicU64 = AtomicU64::new(0);
+static LAST_PACKET: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// DIAGNOSTIC: the counts above as text, starting them again.
+pub fn take_steer_stats() -> String {
+    format!(
+        "pad reads {}, steered {}, own stick {}, blanked {}, new packets {}",
+        READS.swap(0, Ordering::Relaxed),
+        STEERED.swap(0, Ordering::Relaxed),
+        OWN.swap(0, Ordering::Relaxed),
+        BLANKED.swap(0, Ordering::Relaxed),
+        PACKETS.swap(0, Ordering::Relaxed),
+    )
+}
+
 fn apply_steer(state: &mut XINPUT_STATE) {
     if now_ms() >= STEER_UNTIL.load(Ordering::Relaxed) {
         return;
     }
+    READS.fetch_add(1, Ordering::Relaxed);
+    if LAST_PACKET.swap(state.dwPacketNumber as u64, Ordering::Relaxed) != state.dwPacketNumber as u64 {
+        PACKETS.fetch_add(1, Ordering::Relaxed);
+    }
     let pad = &mut state.Gamepad;
     let own = (pad.sThumbLX as i32).abs().max((pad.sThumbLY as i32).abs());
     if own > OWN_STICK {
+        OWN.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    STEERED.fetch_add(1, Ordering::Relaxed);
     let packed = STEER.load(Ordering::Relaxed);
     pad.sThumbLX = (packed >> 16) as u16 as i16;
     pad.sThumbLY = packed as u16 as i16;
@@ -131,6 +159,9 @@ pub fn install() -> Result<()> {
             .initialize(std::mem::transmute(get_state), |pad, state| {
                 let result = XInputGetStateHook.call(pad, state);
                 if result == 0 && !state.is_null() && game_blocked() {
+                    if now_ms() < STEER_UNTIL.load(Ordering::Relaxed) {
+                        BLANKED.fetch_add(1, Ordering::Relaxed);
+                    }
                     (*state).Gamepad = Default::default();
                 } else if result == 0 && !state.is_null() {
                     PAD_SEEN.store(now_ms().max(1), Ordering::Relaxed);

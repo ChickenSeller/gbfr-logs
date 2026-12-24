@@ -6,11 +6,12 @@
 //! members run other state machines, which do walk (`BT::AIMoveAction`); the player's never do.
 //!
 //! While this plugin is on and the character is in full auto and farther than `WALK_FROM` from
-//! its AI move point, the left stick (pad connected) or the move keys (no pad) are held toward
-//! the point (measured on the ground), relative to the game camera, until it is within
-//! `WALK_UNTIL` of it or of the nearest enemy. A walk that does not move the character for `STALL` is given up for `REST`. The move point
-//! (blackboard vector 0xDE2BB15E, the point `AIMoveAction` type 4 walks to) follows the AI's
-//! target; the nearest enemy is used when it is not set. The player's own stick or keys win.
+//! its target enemy, the left stick (pad connected) or the move keys (no pad) are held toward the
+//! enemy (measured on the ground), relative to the game camera, until it is within `WALK_UNTIL`.
+//! The target enemy is the one nearest the AI move point (blackboard vector 0xDE2BB15E, the point
+//! `AIMoveAction` type 4 walks to), or the nearest enemy when it is not set; the point itself
+//! trails the enemy and is not walked to. A walk that does not move the character for `STALL` is
+//! given up for `REST`. The player's own stick or keys win.
 //!
 //! Game 2.1.1: an actor's blackboard is its `ExBlackBoard` base. The behaviour-tree conditions
 //! read values by the CRC-32 of their name, from `std::unordered_map`s whose list sentinel is at
@@ -79,6 +80,14 @@ fn pads_in_background(on: bool) {
     }
 }
 
+/// DIAGNOSTIC: whether a window of the game has the focus.
+fn game_in_foreground() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
 /// Puts the game's own test back, for unloading.
 pub fn restore() {
     pads_in_background(false);
@@ -98,16 +107,29 @@ const MOVE_POINT: u32 = 0xDE2B_B15E;
 
 /// Farther than this from the move point, the character is walked to it.
 const WALK_FROM: f32 = 20.0;
-/// Walking stops within this.
+/// Walking stops within this (a walk to close in goes on to `CLOSE_UNTIL`).
 const WALK_UNTIL: f32 = 12.0;
+/// The action a character idles in. Full auto stops attacking well inside `WALK_FROM` (seen:
+/// idle at 14-17 m), so idling this long beyond `CLOSE_FROM` starts a walk too.
+const IDLE_ACTION: &str = "ExActWait";
+const IDLE_FOR: Duration = Duration::from_secs(1);
+/// An idle character is walked in from this close, and on until `CLOSE_UNTIL`: full auto also
+/// idles inside `WALK_UNTIL` (seen: 19 s at 8.8 m and at 10.6 m), attacking from about 5 m.
+const CLOSE_FROM: f32 = 6.0;
+const CLOSE_UNTIL: f32 = 4.0;
+/// The action of a character running; anything else ends a walk to close in (it attacks).
+const RUN_ACTION: &str = "ExActRun";
+/// Enemies this far above or below are out of reach (seen: one 211 m under the arena).
+const REACH_HEIGHT: f32 = 30.0;
 /// How often the steering is worked out again.
 const EVERY: Duration = Duration::from_millis(250);
 /// How long one steer holds; renewed every `EVERY`, so it lapses on its own if ticks stop.
 const STEER_MS: u64 = 400;
 /// Full stick tilt.
 const FULL_TILT: f32 = 32000.0;
-/// A walk is moving the character when it gets this far from where it last checked. Not "closer
-/// to the target": the target runs too, and a walk that keeps up with it is still working.
+/// A walk is getting somewhere while the character comes this much closer to its target, or the
+/// target itself moves this far (a walk that keeps up with a running target still works). Not
+/// "the character moved": sliding along a wall under a boss on a ledge moves it without end.
 const MOVED_BY: f32 = 2.0;
 /// A walk that has not moved the character for this long is given up.
 const STALL: Duration = Duration::from_secs(3);
@@ -120,10 +142,24 @@ struct State {
     at: Option<Instant>,
     /// The character being walked.
     walking: Option<usize>,
-    /// Where the character last was found moving, and when.
-    moving: Option<([f32; 3], Instant)>,
+    /// How far the target was, where it was, and when, the last time the walk got somewhere.
+    moving: Option<(f32, [f32; 3], Instant)>,
     /// Walking stays off until then after a walk that stopped getting closer.
     resting: Option<Instant>,
+    /// Since when the character has been idle.
+    idle_since: Option<Instant>,
+    /// The walk closes in on an idle character, down to `CLOSE_UNTIL`.
+    closing: bool,
+    /// Full auto has no move point: the game holds the character (a phase change, the start of
+    /// a quest). Walks then stalled 249 times in 257; they wait for the point to come back.
+    held: bool,
+    /// The rest began while full auto was doing something (attacking, casting): it ends as soon
+    /// as the character stands idle, not 8 s later (90 s of idling far off in 12 quests).
+    rest_until_idle: bool,
+    /// DIAGNOSTIC: when the last status line was written.
+    reported: Option<Instant>,
+    /// DIAGNOSTIC: where the character was at the last status line.
+    reported_at: Option<[f32; 3]>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -131,6 +167,12 @@ static STATE: Mutex<State> = Mutex::new(State {
     walking: None,
     moving: None,
     resting: None,
+    idle_since: None,
+    closing: false,
+    held: false,
+    rest_until_idle: false,
+    reported: None,
+    reported_at: None,
 });
 
 pub fn set_enabled(enabled: bool) {
@@ -143,6 +185,7 @@ pub fn set_enabled(enabled: bool) {
 }
 
 fn stop(state: &mut State) {
+    state.closing = false;
     if state.walking.take().is_some() {
         crate::overlay::gamepad::stop_steering();
         pads_in_background(false);
@@ -164,6 +207,28 @@ fn crc32(name: &str) -> u32 {
         }
     }
     !crc
+}
+
+/// DIAGNOSTIC: the keys of a blackboard bool map whose value is set.
+fn board_true_keys(map: usize) -> Vec<u32> {
+    let mut keys = Vec::new();
+    let Some(sentinel) = read_process_value::<usize>(map as *const usize) else {
+        return keys;
+    };
+    let mut node = read_process_value::<usize>(sentinel as *const usize).unwrap_or(0);
+    for _ in 0..MAX_NODES {
+        if node == sentinel || node == 0 {
+            break;
+        }
+        if read_process_value::<u8>((node + BOOL_VALUE) as *const u8).is_some_and(|v| v != 0) {
+            if let Some(key) = read_process_value::<u32>((node + NODE_KEY) as *const u32) {
+                keys.push(key);
+            }
+        }
+        node = read_process_value::<usize>(node as *const usize).unwrap_or(0);
+    }
+    keys.sort_unstable();
+    keys
 }
 
 /// The value under `key` in a blackboard map whose list sentinel is at `map`.
@@ -209,8 +274,22 @@ fn stick_toward(from: [f32; 3], to: [f32; 3], eye: [f32; 3], target: [f32; 3]) -
     }
     let (fx, fz, dx, dz) = (fx / flen, fz / flen, dx / dlen, dz / dlen);
     let forward = fx * dx + fz * dz;
-    let right = fz * dx - fx * dz;
+    // The game's world is right-handed seen from above: facing +z, the camera's right is -x.
+    // Taken the other way the stick was mirrored, which only looked right for targets ahead and
+    // sent the character away from anything off to a side (34 of 39 logged runs fit the mirror).
+    let right = fx * dz - fz * dx;
     Some(((right * FULL_TILT) as i16, (forward * FULL_TILT) as i16))
+}
+
+/// DIAGNOSTIC: the actor whose hits are counted (the full-auto character) and its hit count.
+static HIT_ACTOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// DIAGNOSTIC: called for every damage event with the hitting member's own actor.
+pub fn count_hit(actor: usize) {
+    if actor != 0 && actor == HIT_ACTOR.load(Ordering::Relaxed) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Runs every frame the overlay draws; does its work a few times a second while on.
@@ -239,53 +318,168 @@ pub fn tick() {
     let Some(me) = position(character.instance) else {
         return;
     };
+    HIT_ACTOR.store(character.instance, Ordering::Relaxed);
     let move_point = board_value::<[f32; 4]>(board + VECTORS, MOVE_POINT, VECTOR_VALUE)
         .map(|v| [v[0], v[1], v[2]])
         .filter(|p| p.iter().any(|x| *x != 0.0));
-    let nearest_enemy = characters
+    let enemies: Vec<[f32; 3]> = characters
         .iter()
         .filter(|c| c.kind == Kind::Enemy)
         .filter_map(|c| position(c.instance))
-        .min_by(|a, b| ground_distance(me, *a).total_cmp(&ground_distance(me, *b)));
-    let Some(point) = move_point.or(nearest_enemy) else {
+        .filter(|e| (e[1] - me[1]).abs() <= REACH_HEIGHT)
+        .collect();
+    let nearest = |to: [f32; 3]| {
+        enemies
+            .iter()
+            .copied()
+            .min_by(|a, b| ground_distance(to, *a).total_cmp(&ground_distance(to, *b)))
+    };
+    let nearest_enemy = nearest(me);
+    // The move point only says which enemy the AI is after (the one nearest it): it trails that
+    // enemy, so the character walks to and stops by the enemy itself. Stopping by the move point
+    // left it attacking the air 20 m short of an enemy that had moved on.
+    let Some(point) = move_point.and_then(nearest).or(nearest_enemy) else {
         stop(&mut state);
         return;
     };
     // On the ground: a flying boss is out of reach above, however close the character comes.
-    // Near an enemy is near enough too: the move point can be on the far side of a big boss,
-    // behind its body, while the character is already beside it and attacking.
-    let far = nearest_enemy
-        .map(|enemy| ground_distance(me, enemy))
-        .map_or(ground_distance(me, point), |enemy| enemy.min(ground_distance(me, point)));
+    let far = ground_distance(me, point);
     let walking = state.walking == Some(character.instance);
-    if !walking && state.resting.is_some_and(|until| now < until) {
+    let current_action = super::actions::current(character.instance);
+    if current_action.as_ref().is_some_and(|(_, name)| name == IDLE_ACTION) {
+        state.idle_since.get_or_insert(now);
+    } else {
+        state.idle_since = None;
+    }
+    let idle = state.idle_since.is_some_and(|since| now.duration_since(since) >= IDLE_FOR);
+    // DIAGNOSTIC: what the character does and how far everything is, once a second.
+    if state.reported.map_or(true, |at| now.duration_since(at) >= Duration::from_secs(1)) {
+        state.reported = Some(now);
+        // Which way the character went since the last line, against the way to its target, and
+        // the stick a walk would push with the camera now.
+        let heading = state.reported_at.and_then(|was| {
+            let (mx, mz) = (me[0] - was[0], me[2] - was[2]);
+            let (tx, tz) = (point[0] - was[0], point[2] - was[2]);
+            let (ml, tl) = ((mx * mx + mz * mz).sqrt(), (tx * tx + tz * tz).sqrt());
+            (ml >= 0.5 && tl >= 0.5).then(|| {
+                let cos = ((mx * tx + mz * tz) / (ml * tl)).clamp(-1.0, 1.0);
+                format!(
+                    "moved {ml:.1} m toward yaw {:.0}° ({:.0}° off the target)",
+                    mx.atan2(mz).to_degrees(),
+                    cos.acos().to_degrees()
+                )
+            })
+        });
+        state.reported_at = Some(me);
+        let steer = crate::overlay::debug_view::camera_eye_target().map_or_else(
+            || "no camera".to_string(),
+            |(eye, look)| {
+                let yaw = (look[0] - eye[0]).atan2(look[2] - eye[2]).to_degrees();
+                let to = (point[0] - me[0]).atan2(point[2] - me[2]).to_degrees();
+                let ai = move_point.map_or("none".to_string(), |p| {
+                    format!("{:.0}°", (p[0] - me[0]).atan2(p[2] - me[2]).to_degrees())
+                });
+                format!(
+                    "camera yaw {yaw:.0}°, target yaw {to:.0}°, move point yaw {ai}, stick {:?}",
+                    stick_toward(me, point, eye, look)
+                )
+            },
+        );
+        info!(
+            "Enhanced AI heading: {}; {steer}",
+            heading.as_deref().unwrap_or("still"),
+        );
+        let enemy = nearest_enemy.map(|e| format!("{:.1} m (height {:+.1})", ground_distance(me, e), e[1] - me[1]));
+        let action = current_action
+            .as_ref()
+            .map_or_else(|| "?".to_string(), |(id, name)| format!("{name}#{id}"));
+        info!(
+            "Enhanced AI status: target {:.1} m, enemy {}, move point {}, enemies {}, walking {walking}, resting {}, action {action}, hits {}, bools {}",
+            far,
+            enemy.as_deref().unwrap_or("none"),
+            move_point.map_or("none".to_string(), |p| format!("{:.1} m", ground_distance(me, p))),
+            characters.iter().filter(|c| c.kind == Kind::Enemy).count(),
+            state.resting.is_some_and(|until| now < until),
+            HITS.swap(0, Ordering::Relaxed),
+            board_true_keys(board + BOOLS)
+                .iter()
+                .map(|k| format!("{k:08x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    if move_point.is_none() {
+        if !state.held {
+            state.held = true;
+            info!(
+                "Enhanced AI: {} has no move point; waiting for the game to let it go",
+                character.class
+            );
+        }
+        stop(&mut state);
         return;
     }
-    if (!walking && far <= WALK_FROM) || (walking && far < WALK_UNTIL) {
+    if state.held {
+        // Whatever a walk ran into while held is over: walk again at once.
+        state.held = false;
+        state.resting = None;
+    }
+    if !walking && state.resting.is_some_and(|until| now < until) {
+        if !(state.rest_until_idle && idle) {
+            return;
+        }
+        state.resting = None;
+    }
+    let start_from = if idle { CLOSE_FROM } else { WALK_FROM };
+    let until = if state.closing { CLOSE_UNTIL } else { WALK_UNTIL };
+    // Closing in ends once full auto does something itself (attacks, dodges).
+    let acting = current_action
+        .as_ref()
+        .is_some_and(|(_, name)| name != IDLE_ACTION && name != RUN_ACTION);
+    if walking && state.closing && acting {
+        stop(&mut state);
+        return;
+    }
+    if (!walking && far <= start_from) || (walking && far < until) {
         if walking {
-            info!("Enhanced AI: {} reached its target ({far:.1} m)", character.class);
+            info!(
+                "Enhanced AI: {} reached its target ({far:.1} m) [{}; {}]",
+                character.class,
+                crate::overlay::gamepad::take_steer_stats(),
+                if game_in_foreground() { "foreground" } else { "background" },
+            );
         }
         stop(&mut state);
         return;
     }
     if walking {
         match state.moving {
-            Some((at, _)) if distance(at, me) >= MOVED_BY => state.moving = Some((me, now)),
-            Some((_, since)) if now.duration_since(since) >= STALL => {
+            Some((was, target_at, _))
+                if was - far >= MOVED_BY || distance(target_at, point) >= MOVED_BY =>
+            {
+                state.moving = Some((far, point, now))
+            }
+            Some((_, _, since)) if now.duration_since(since) >= STALL => {
                 // Something holds it (an attack it is in, the start of a quest, a wall): leave it
                 // to full auto for a while rather than hold the stick for good.
                 info!(
-                    "Enhanced AI: {} has not moved in {} s ({far:.1} m from its target); leaving it to full auto for {} s",
+                    "Enhanced AI: {} has not moved in {} s ({far:.1} m from its target); leaving it to full auto for {} s [{}; {}; action {}]",
                     character.class,
                     STALL.as_secs(),
-                    REST.as_secs()
+                    REST.as_secs(),
+                    crate::overlay::gamepad::take_steer_stats(),
+                    if game_in_foreground() { "foreground" } else { "background" },
+                    current_action.as_ref().map_or("?", |(_, name)| name.as_str()),
                 );
                 stop(&mut state);
                 state.resting = Some(now + REST);
+                state.rest_until_idle = current_action
+                    .as_ref()
+                    .is_some_and(|(_, name)| name != IDLE_ACTION && name != RUN_ACTION);
                 return;
             }
             Some(_) => {}
-            None => state.moving = Some((me, now)),
+            None => state.moving = Some((far, point, now)),
         }
     }
     let Some((eye, target)) = crate::overlay::debug_view::camera_eye_target() else {
@@ -296,14 +490,17 @@ pub fn tick() {
     };
     crate::overlay::gamepad::steer(x, y, STEER_MS);
     if !walking {
+        state.closing = idle && far <= WALK_FROM;
         info!(
-            "Enhanced AI: {} is {far:.1} m from its target: walking to it by {}",
+            "Enhanced AI: {} is {far:.1} m from its target{}: walking to it by {}",
             character.class,
+            if idle { " and idle" } else { "" },
             crate::overlay::gamepad::steer_via()
         );
         state.walking = Some(character.instance);
+        let _ = crate::overlay::gamepad::take_steer_stats();
         pads_in_background(true);
-        state.moving = Some((me, now));
+        state.moving = Some((far, point, now));
     }
 }
 
@@ -325,7 +522,7 @@ mod tests {
         assert_eq!(stick_toward([0.0; 3], [0.0, 0.0, 10.0], eye, target), Some((0, 32000)));
         // Behind: stick down.
         assert_eq!(stick_toward([0.0; 3], [0.0, 0.0, -10.0], eye, target), Some((0, -32000)));
-        // To the side (+x): the sign the in-game test confirmed walks the right way.
-        assert_eq!(stick_toward([0.0; 3], [10.0, 0.0, 0.0], eye, target), Some((32000, 0)));
+        // To the side (+x): the camera's left, as the game's runs showed.
+        assert_eq!(stick_toward([0.0; 3], [10.0, 0.0, 0.0], eye, target), Some((-32000, 0)));
     }
 }

@@ -81,6 +81,10 @@ impl Server {
             match read_pipe {
                 Ok(stream) => {
                     info!("Pipe client connected");
+                    match stream.client_process_id() {
+                        Ok(pid) => shutdown::watch_app(pid),
+                        Err(error) => warn!("Could not tell the app's process: {error}"),
+                    }
                     let rx = self.tx.subscribe();
                     hooks::reset_client_identity_emissions();
                     tokio::spawn(async move {
@@ -233,5 +237,6 @@ fn entry() {
     }
 
     let _ = initialize_logger();
+    shutdown::watch_unload_event();
     shutdown::spawn(setup);
 }

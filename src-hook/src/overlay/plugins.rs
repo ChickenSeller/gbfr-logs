@@ -791,7 +791,7 @@ fn render_auto_repeat(ui: &Ui, interactive: bool, config: &mut PluginsConfig) {
     }
     if ui.is_item_hovered() {
         ui.tooltip_text(
-            "结算时自动选择「再次挑战」并跳过结算，刷完设定局数后自动结束结算。仅单人游玩时生效，联机时不动作。\n游戏重启后默认关闭。",
+            "结算时自动选择「再次挑战」并跳过结算，刷完设定局数后自动结束结算。仅单人游玩时生效，联机时不动作。\n重新加载插件后保持原来的开关；游戏重启后默认关闭。",
         );
     }
 

@@ -165,7 +165,8 @@
       "attack-types": "Attack Types",
       "damage-taken": "Damage Taken",
       "combat-log": "Combat Log",
-      "statuses": "Status Effects"
+      "statuses": "Status Effects",
+      "items": "Items"
     },
     "attack-types": {
       "normal": "Normal Attacks",
@@ -209,7 +210,11 @@
       "status-removed": "{{actor}}: {{status}} ended",
       "kind-status": "Status Effects",
       "part-broken": "{{enemy}}: part broken",
-      "kind-partBreak": "Part Breaks"
+      "kind-partBreak": "Part Breaks",
+      "item-gained": "Gained {{item}} ×{{count}}",
+      "item-reward": "Reward: {{item}} ×{{count}}",
+      "kind-item": "Items",
+      "unknown-item": "Unknown item {{id}}"
     },
     "statuses": {
       "StatusDebuffGrab": "Grabbed (throw)",
@@ -387,6 +392,14 @@
     "diagnostics": {
       "exported": "Diagnostics saved: {{path}}",
       "failed": "Diagnostics export failed: {{error}}"
+    },
+    "items-tab": {
+      "item": "Item",
+      "during-quest": "During the quest",
+      "rewards": "Rewards",
+      "total": "Total",
+      "empty": "No items were recorded for this quest.",
+      "kinds": "{{count}} kinds of items"
     }
   },
   "characters": {

@@ -65,6 +65,7 @@ impl OnBattleEndHook {
     fn run(&self, a1: *const usize) {
         unsafe { OnBattleEnd.call(a1) };
         super::reset_battle_identity_state();
+        super::loot::battle_ended();
         super::auto_repeat::on_result_screen();
         let _ = self.tx.send(Message::OnBattleEnd);
     }
@@ -103,6 +104,7 @@ impl OnLoadQuestHook {
         println!("on load quest state");
 
         let ret = unsafe { OnLoadQuestState.call(a1) };
+        super::loot::quest_loaded();
         let quest_state_ptr = unsafe { a1.byte_add(0x1D8) } as *mut QuestState;
 
         if quest_state_ptr.is_null() {

@@ -165,7 +165,8 @@
       "attack-types": "攻撃タイプ",
       "damage-taken": "被ダメージ",
       "combat-log": "戦闘ログ",
-      "statuses": "状態効果"
+      "statuses": "状態効果",
+      "items": "入手アイテム"
     },
     "attack-types": {
       "normal": "通常攻撃",
@@ -209,7 +210,11 @@
       "status-removed": "{{actor}}の{{status}}が解除",
       "kind-status": "状態効果",
       "part-broken": "{{enemy}}の部位を破壊",
-      "kind-partBreak": "部位破壊"
+      "kind-partBreak": "部位破壊",
+      "item-gained": "{{item}} ×{{count}} を入手",
+      "item-reward": "報酬：{{item}} ×{{count}}",
+      "kind-item": "入手アイテム",
+      "unknown-item": "不明なアイテム {{id}}"
     },
     "statuses": {
       "StatusDebuffGrab": "投げ技（拘束）",
@@ -391,6 +396,14 @@
     "diagnostics": {
       "exported": "診断ファイルを保存しました：{{path}}",
       "failed": "診断ファイルの書き出しに失敗しました：{{error}}"
+    },
+    "items-tab": {
+      "item": "アイテム",
+      "during-quest": "クエスト中",
+      "rewards": "報酬",
+      "total": "合計",
+      "empty": "このクエストで入手したアイテムは記録されていません。",
+      "kinds": "{{count}} 種類"
     }
   },
   "characters": {

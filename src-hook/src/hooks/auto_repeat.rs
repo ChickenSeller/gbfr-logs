@@ -392,7 +392,41 @@ pub fn setup(process: &Process) -> Result<()> {
         }
     }
     INSTALLED.store(true, Ordering::Relaxed);
+    restore();
     Ok(())
+}
+
+/// Where the switch and the count of retries outlive a reload of the hook: an environment
+/// variable of the game process. A new game process starts without it, so the plugin is off
+/// after the game restarts, and only then.
+const REMEMBERED: &str = "GBFR_LOGS_AUTO_REPEAT";
+
+/// Notes the switch and the count in the game process.
+fn remember() {
+    let value = format!(
+        "{}:{}",
+        u8::from(ENABLED.load(Ordering::Relaxed)),
+        DONE.load(Ordering::Relaxed)
+    );
+    std::env::set_var(REMEMBERED, value);
+}
+
+/// Takes back what an earlier hook in this game process noted.
+fn restore() {
+    let Ok(value) = std::env::var(REMEMBERED) else {
+        return;
+    };
+    let Some((enabled, done)) = value.split_once(':') else {
+        return;
+    };
+    if enabled == "1" {
+        set_enabled(true);
+        if let Ok(done) = done.parse::<i64>() {
+            DONE.store(done, Ordering::Relaxed);
+        }
+        info!("Auto repeat: kept on from before the hook was reloaded ({done} retried)");
+        remember();
+    }
 }
 
 /// A function of a result step's vtable. Most steps update in slot 5 and start in slot 9; the
@@ -1139,6 +1173,7 @@ fn count_retry() {
     CARRIED.store(true, Ordering::Relaxed);
     let done = DONE.fetch_add(1, Ordering::Relaxed) + 1;
     info!("Auto repeat: retrying the quest ({done} so far)");
+    remember();
 }
 
 fn stop(reason: StopReason) {
@@ -1146,6 +1181,7 @@ fn stop(reason: StopReason) {
         info!("Auto repeat stopped: {reason:?}");
     }
     STOP_REASON.store(reason as u8, Ordering::Relaxed);
+    remember();
 }
 
 pub(crate) fn online() -> bool {
@@ -1218,6 +1254,7 @@ pub fn set_enabled(enabled: bool) {
     }
     ENABLED.store(enabled, Ordering::Relaxed);
     info!("Auto repeat {}", if enabled { "on" } else { "off" });
+    remember();
 }
 
 /// Applies the window's options; called every frame, so edits take effect at once. `runs` counts

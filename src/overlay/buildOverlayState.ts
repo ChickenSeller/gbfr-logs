@@ -241,7 +241,8 @@ const overlayCombatLog = (
   const ownIndex = partyData[0]?.actorIndex;
   return entries
     .map((entry) => formatCombatLogEntry(entry, context))
-    .filter((line) => !values.streamerMode || line.actorIndex === ownIndex)
+    // Items are the player's own.
+    .filter((line) => !values.streamerMode || line.actorIndex === ownIndex || line.kind === "item")
     .slice(-OVERLAY_COMBAT_LOG_LINES)
     .map((line) => ({ time: line.time, text: line.text, color: hexToRgb(line.color) }));
 };

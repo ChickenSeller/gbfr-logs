@@ -528,7 +528,12 @@ pub fn party_messages() -> Vec<protocol::Message> {
         .filter(|actor| actor.player)
     {
         let pointer = actor.instance as *const usize;
-        let type_id = super::actor_type_id(pointer);
+        // Runs on the status thread, not the game's: calling the actor's own type function
+        // crashed the game when a quest ended and the actor was torn down under it (vtable
+        // already cleared). Read the id without calling game code; a dead actor is skipped.
+        let Some(type_id) = super::static_type_id(actor.instance) else {
+            continue;
+        };
         let (parent_type, parent_index, identity_actor) =
             match super::get_source_parent_instance(type_id, pointer) {
                 Some((parent_type, parent)) => (parent_type, super::actor_idx(parent), parent),

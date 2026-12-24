@@ -5,7 +5,10 @@ use std::{collections::HashMap, fs::File, io::Write, path::Path};
 
 use anyhow::Context;
 use db::logs::LogEntry;
-use dll_syringe::{process::OwnedProcess, Syringe};
+use dll_syringe::{
+    process::{OwnedProcess, Process},
+    Syringe,
+};
 use interprocess::os::windows::named_pipe::tokio::RecvPipeStream;
 use log::{info, warn, LevelFilter};
 use parser::{
@@ -24,8 +27,10 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use tokio_stream::StreamExt;
 use tokio_util::codec::FramedRead;
 
+mod crash;
 mod db;
 mod diagnostics;
+mod hook_module;
 mod overlay;
 mod parser;
 
@@ -407,7 +412,6 @@ async fn check_and_perform_hook(app: AppHandle) {
     loop {
         match OwnedProcess::find_first_by_name("granblue_fantasy_relink.exe") {
             Some(target) => {
-                let syringe = Syringe::for_process(target);
                 let debug_dll_path = Path::new("hook-dbg.dll");
                 let mut dll_path = Path::new("hook.dll");
 
@@ -418,10 +422,36 @@ async fn check_and_perform_hook(app: AppHandle) {
                     dll_path = debug_dll_path;
                 }
 
+                let pid = target.pid().map_or(0, |pid| pid.get());
+                // Our own hook, still in the same game after the connection dropped: keep it.
+                if pid != 0
+                    && INJECTED_INTO.load(std::sync::atomic::Ordering::SeqCst) == pid
+                    && !hook_module::find(pid).is_empty()
+                {
+                    info!("Reconnecting to the hook this app injected");
+                    connect_and_run_parser(app);
+                    break;
+                }
+
+                // A hook the last app left in the game (it was killed or crashed before it could
+                // unload it) would keep running instead of the new one: take it out first.
+                if !unload_leftover_hook(&app, &target, pid).await {
+                    let _ = app.emit_all(
+                        "error-alert",
+                        "An old Hook is still in the game and could not be removed; restart the game to load the new one.",
+                    );
+                    connect_and_run_parser(app);
+                    break;
+                }
+
+                let syringe = Syringe::for_process(target);
+                let staged = stage_hook(dll_path);
+                let dll_path = staged.as_deref().unwrap_or(dll_path);
                 info!("Found game process, injecting DLL: {:?}", dll_path);
 
                 match syringe.inject(dll_path) {
                     Ok(_) => {
+                        INJECTED_INTO.store(pid, std::sync::atomic::Ordering::SeqCst);
                         let _ = app.emit_all("success-alert", "Found game..");
                     }
                     Err(error) => {
@@ -443,6 +473,66 @@ async fn check_and_perform_hook(app: AppHandle) {
             None => {
                 tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
             }
+        }
+    }
+}
+
+/// How long a leftover hook gets to unload: its threads get 5 s, then calls in flight 0.5 s.
+const LEFTOVER_UNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The game process this app injected its hook into, so a reconnect to the same game keeps it.
+static INJECTED_INTO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Asks a hook already in the game to unload itself, the way quitting does, and waits until it
+/// has gone. One that unloaded but stayed mapped (an older hook injected twice) is freed from
+/// here. False when one is still loaded.
+async fn unload_leftover_hook(app: &AppHandle, game: &OwnedProcess, pid: u32) -> bool {
+    if hook_module::find(pid).is_empty() {
+        return true;
+    }
+    info!("A hook is still loaded in the game; asking it to unload before injecting");
+    let feed = app.state::<overlay::OverlayFeed>().inner().clone();
+    let deadline = std::time::Instant::now() + LEFTOVER_UNLOAD_TIMEOUT;
+    let mut asked = None::<std::time::Instant>;
+    loop {
+        let Some(module) = hook_module::find(pid).into_iter().next() else {
+            info!("The old hook unloaded");
+            return true;
+        };
+        // An empty shell never answers: free it rather than wait.
+        if hook_module::running_threads(pid, &module) == Some(0) {
+            return hook_module::free_empty(game, pid);
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        // Ask again now and then: the hook may still be starting its pipe.
+        if asked.map_or(true, |at| at.elapsed() >= std::time::Duration::from_secs(2)) {
+            // The event reaches a hook whose overlay pipe is not open; the pipe reaches older ones.
+            if hook_module::signal_unload(pid) {
+                info!("Asked the old hook to unload through its event");
+            }
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), feed.unload_hook()).await;
+            asked = Some(std::time::Instant::now());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    warn!("The old hook is still loaded after {LEFTOVER_UNLOAD_TIMEOUT:?}");
+    false
+}
+
+/// Copies the hook to the data folder and returns the copy, so the game locks the copy rather
+/// than the installed (or freshly built) `hook.dll`, which can then be replaced while the game
+/// runs. None (inject the original) when the copy cannot be made.
+fn stage_hook(dll_path: &Path) -> Option<std::path::PathBuf> {
+    let dir = protocol::paths::data_dir()?.join("hook");
+    let staged = dir.join(dll_path.file_name()?);
+    let result = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(dll_path, &staged));
+    match result {
+        Ok(_) => Some(staged),
+        Err(error) => {
+            warn!("Could not copy the hook to {staged:?}, injecting it in place: {error}");
+            None
         }
     }
 }
@@ -498,6 +588,9 @@ fn connect_and_run_parser(app: AppHandle) {
                                         }
                                         protocol::Message::PartBroken(event) => {
                                             state.on_part_broken(event);
+                                        }
+                                        protocol::Message::ItemGained(event) => {
+                                            state.on_item_gained(event);
                                         }
                                         protocol::Message::LinkAttack(event) => {
                                             state.on_link_attack(event);
@@ -802,12 +895,17 @@ fn menu_tray_handler(handle: &AppHandle, event: SystemTrayEvent) {
                 let _ = handle.save_window_state(StateFlags::all());
                 // Take the hook out of the game too, so its overlay goes and the next launch
                 // can inject again without restarting the game.
+                let game = INJECTED_INTO.load(std::sync::atomic::Ordering::SeqCst);
+                if game != 0 {
+                    hook_module::signal_unload(game);
+                }
                 let feed = handle.state::<overlay::OverlayFeed>().inner().clone();
                 tauri::async_runtime::block_on(async move {
                     let _ =
                         tokio::time::timeout(std::time::Duration::from_secs(1), feed.unload_hook())
                             .await;
                 });
+                warn!("Quitting from the tray menu");
                 handle.exit(0)
             }
             _ => {}
@@ -875,6 +973,18 @@ fn show_about_window(handle: &AppHandle) {
 fn main() {
     info!("Starting application..");
 
+    crash::install();
+    // A panic otherwise only reaches the console, which an installed app does not have.
+    let default_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        log::error!(
+            "Panic: {panic}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        log::logger().flush();
+        default_panic(panic);
+    }));
+
     // Kaguya Edition renamed the data folder (gbfr-logs-awa -> gbfr-logs-kaguya). Done before
     // the hook is injected, so both find the moved settings and logs.
     match protocol::paths::migrate_legacy_data_dir() {
@@ -935,6 +1045,15 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, event| match event {
+            // Logged so an unexpected exit says how it happened.
+            tauri::RunEvent::ExitRequested { .. } => warn!("Exit requested (no window left)"),
+            tauri::RunEvent::Exit => {
+                warn!("Exiting");
+                log::logger().flush();
+            }
+            _ => {}
+        });
 }

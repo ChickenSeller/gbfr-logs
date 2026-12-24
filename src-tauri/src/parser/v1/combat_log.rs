@@ -70,6 +70,14 @@ pub enum CombatLogEntry {
         actor_index: u32,
         class_name: String,
     },
+    /// The player gained an item: on the way, or from the result (`reward`).
+    #[serde(rename_all = "camelCase")]
+    ItemGained {
+        time: i64,
+        item_id: u32,
+        count: i32,
+        reward: bool,
+    },
 }
 
 fn damage_entry(time: i64, event: &DamageEvent) -> CombatLogEntry {
@@ -132,6 +140,12 @@ pub fn entry(time: i64, message: &Message) -> Option<CombatLogEntry> {
             time,
             actor_index: event.actor_index,
             class_name: event.class_name.clone(),
+        },
+        Message::ItemGained(event) => CombatLogEntry::ItemGained {
+            time,
+            item_id: event.item_id,
+            count: event.count,
+            reward: event.reward,
         },
         _ => return None,
     })

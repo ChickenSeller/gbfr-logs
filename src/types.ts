@@ -219,7 +219,9 @@ export type CombatLogEntry =
   | { kind: "sbaReady" | "sbaPerform" | "sbaChain" | "death"; time: number; actorIndex: number }
   | { kind: "statusApplied"; time: number; actorIndex: number; className: string; sourceType: number | null }
   | { kind: "statusRemoved"; time: number; actorIndex: number; className: string }
-  | { kind: "partBroken"; time: number; enemyType: number; partId: number };
+  | { kind: "partBroken"; time: number; enemyType: number; partId: number }
+  /** An item the player gained: during the quest, or from its result (`reward`). */
+  | { kind: "itemGained"; time: number; itemId: number; count: number; reward: boolean };
 
 /** Statistics of one status class on one party member. */
 export type StatusStats = {

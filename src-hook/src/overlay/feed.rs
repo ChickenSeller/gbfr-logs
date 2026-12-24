@@ -29,24 +29,42 @@ pub struct Snapshot {
     revision: u64,
 }
 
-/// Starts the pipe server. Must be called from inside the hook's tokio runtime.
+/// Starts the pipe server. Must be called from inside the hook's tokio runtime. The pipe is
+/// closed when the hook unloads, so the next hook can open it again.
 pub fn spawn() {
     tokio::spawn(async {
-        let listener = match PipeListenerOptions::new()
-            .path(protocol::OVERLAY_PIPE_NAME)
-            .mode(PipeMode::Bytes)
-            .accept_remote(false)
-            .create_tokio_recv_only()
-        {
-            Ok(listener) => listener,
-            Err(error) => {
-                warn!("Could not create the overlay pipe listener: {error:?}");
-                return;
+        let mut failures = 0u32;
+        let listener = loop {
+            match PipeListenerOptions::new()
+                .path(protocol::OVERLAY_PIPE_NAME)
+                .mode(PipeMode::Bytes)
+                .accept_remote(false)
+                .create_tokio_recv_only()
+            {
+                Ok(listener) => break listener,
+                Err(error) => {
+                    // A hook that is still unloading may hold the pipe for a moment: retry.
+                    if failures == 0 {
+                        warn!("Could not create the overlay pipe listener (retrying): {error:?}");
+                    }
+                    failures += 1;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        () = crate::shutdown::wait() => return,
+                    }
+                }
             }
         };
+        if failures > 0 {
+            info!("Overlay pipe listener created after {failures} retries");
+        }
 
         loop {
-            match listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                () = crate::shutdown::wait() => break,
+            };
+            match accepted {
                 Ok(stream) => {
                     info!("Overlay feed connected");
                     tokio::spawn(async move {

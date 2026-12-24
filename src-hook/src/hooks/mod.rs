@@ -33,6 +33,7 @@ mod ffi;
 mod globals;
 pub mod hits;
 pub mod hurtboxes;
+pub mod loot;
 pub mod player;
 mod quest;
 pub mod rtti;
@@ -145,6 +146,14 @@ pub fn setup_hooks(tx: event::Tx) -> Result<()> {
         }
     }
 
+    match loot::setup(&process, tx.clone()) {
+        Ok(()) => crate::diagnostics::note("quest rewards", "enabled"),
+        Err(error) => {
+            warn!("Quest rewards unavailable: {error}");
+            crate::diagnostics::note("quest rewards", format!("unavailable: {error}"));
+        }
+    }
+
     match treasure::setup(&process) {
         Ok(()) => crate::diagnostics::note("treasure boxes", "enabled"),
         Err(error) => {
@@ -210,6 +219,9 @@ pub fn disable_detours() {
     off("OnLoadQuestState", &quest::OnLoadQuestState);
     off("OnShowResultScreen", &quest::OnShowResultScreen);
     off("OnBattleEnd", &quest::OnBattleEnd);
+    // Left in place, these jumped into the unloaded hook the next time the game added an item.
+    off("AddItem", &loot::AddItem);
+    off("GrantRewards", &loot::GrantRewards);
     off("OnSBAUpdate", &sba::OnSBAUpdate);
     off("OnSBAAttempt", &sba::OnSBAAttempt);
     off("OnCheckSBACollision", &sba::OnCheckSBACollision);
@@ -337,7 +349,7 @@ pub fn get_source_parent_instance(
         // Wp1890: Cagliostro's Ouroboros Dragon Sled -> Pl1800
         0xC9F45042 => {
             let parent_instance = parent_specified_instance_at(source, 0x558)?;
-            Some((actor_type_id(parent_instance), parent_instance))
+            Some((static_type_id(parent_instance as usize)?, parent_instance))
         }
         // Pl2000: Id's Dragon Form -> Pl1900
         ID_DRAGON_TYPE => {
@@ -353,12 +365,12 @@ pub fn get_source_parent_instance(
         // Wp2290: Seofon's Avatar
         0x5B1AB457 => {
             let parent_instance = parent_specified_instance_at(source, 0x500)?;
-            Some((actor_type_id(parent_instance), parent_instance))
+            Some((static_type_id(parent_instance as usize)?, parent_instance))
         }
         // Pl0600PlantRose
         0x69C0CA71 => {
             let parent_instance = parent_specified_instance_at(source, 0x7E0)?;
-            Some((actor_type_id(parent_instance), parent_instance))
+            Some((static_type_id(parent_instance as usize)?, parent_instance))
         }
         _ => None,
     }

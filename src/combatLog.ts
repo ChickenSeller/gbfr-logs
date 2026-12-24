@@ -9,12 +9,13 @@ import { CharacterType, CombatLogEntry, ComputedPlayerState, EncounterState, Pla
 import {
   getSkillName,
   resolvePlayerColor,
+  toHashString,
   translateCharacterType,
   translateEnemyTypeId,
   translatedPlayerName,
 } from "./utils";
 
-export const COMBAT_LOG_KINDS = ["damage", "damageTaken", "status", "partBreak", "sba", "death"] as const;
+export const COMBAT_LOG_KINDS = ["damage", "damageTaken", "status", "partBreak", "sba", "death", "item"] as const;
 export type CombatLogKind = (typeof COMBAT_LOG_KINDS)[number];
 
 export type CombatLogLine = {
@@ -49,6 +50,8 @@ export const kindOf = (entry: CombatLogEntry): CombatLogKind => {
       return "status";
     case "partBroken":
       return "partBreak";
+    case "itemGained":
+      return "item";
     default:
       return "sba";
   }
@@ -62,6 +65,12 @@ export const formatTime = (ms: number): string => {
 };
 
 const formatNumber = (value: number) => value.toLocaleString();
+
+/** An item's name in the selected language, from `items.json`. */
+export const itemName = (id: number): string => {
+  const hash = toHashString(id);
+  return t([`items:${hash}.text`, "ui.combat-log.unknown-item"], { id: hash.toUpperCase() });
+};
 
 const playerOf = (index: number, characterType: CharacterType): ComputedPlayerState => ({
   index,
@@ -198,6 +207,17 @@ export const formatCombatLogEntry = (entry: CombatLogEntry, context: CombatLogCo
         color: "#ffd43b",
         actorIndex: -1,
         text: t("ui.combat-log.part-broken", { enemy: translateEnemyTypeId(entry.enemyType) }),
+      };
+    case "itemGained":
+      return {
+        time,
+        kind,
+        color: entry.reward ? "#ffd43b" : "#8ce99a",
+        actorIndex: -1,
+        text: t(entry.reward ? "ui.combat-log.item-reward" : "ui.combat-log.item-gained", {
+          item: itemName(entry.itemId),
+          count: entry.count,
+        }),
       };
     case "statusApplied":
     case "statusRemoved": {

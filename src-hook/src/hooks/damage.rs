@@ -190,6 +190,11 @@ impl OnProcessDamageHook {
             let _ = self.tx.send(Message::PlayerLoadEvent(load));
         }
 
+        // DIAGNOSTIC: hits by each party member's own actor, for enhanced AI's status line.
+        super::enhanced_ai::count_hit(identity_actor as usize);
+        // Damage is dealt only in a quest: items from now on are the quest's, also when the
+        // hook was injected after the quest loaded.
+        super::loot::in_battle();
         // Party members' hits, for the debug view.
         if super::enemy_hp::is_player_type(source_parent_type_id) {
             // The acting form (Id's dragon) stands in for the member in the debug view; pets

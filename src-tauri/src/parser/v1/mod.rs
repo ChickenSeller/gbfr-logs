@@ -735,6 +735,10 @@ impl Parser {
         add_party_rows(&mut self.derived_state, &self.encounter.player_data);
 
         for (timestamp, event) in self.encounter.event_log() {
+            // Rewards come at the result screen, after the fight: they do not lengthen it.
+            if matches!(event, Message::ItemGained(_)) {
+                continue;
+            }
             self.derived_state.end_time = *timestamp;
             self.derived_state.statuses.touch(*timestamp);
             self.derived_state.missed.touch(*timestamp);
@@ -813,6 +817,10 @@ impl Parser {
         add_party_rows(&mut self.derived_state, &self.encounter.player_data);
 
         for (timestamp, event) in self.encounter.event_log() {
+            // Rewards come at the result screen, after the fight: they do not lengthen it.
+            if matches!(event, Message::ItemGained(_)) {
+                continue;
+            }
             self.derived_state.end_time = *timestamp;
             self.derived_state.statuses.touch(*timestamp);
 
@@ -871,13 +879,19 @@ impl Parser {
         let mut last_event_timestamp = start_time;
 
         for (timestamp, event) in self.encounter.event_log() {
+            // Rewards come after the fight, past the end the chart is sized for.
+            if matches!(event, Message::ItemGained(_)) {
+                continue;
+            }
             let last_index = ((last_event_timestamp - start_time) / interval) as usize;
             let index = ((timestamp - start_time) / interval) as usize;
 
             // Carry over the previous values to the current timeslice.
             if last_index != index && last_index > 0 {
                 for (_, entries) in chart_values.iter_mut() {
-                    let previous_value = entries[last_index];
+                    let Some(&previous_value) = entries.get(last_index) else {
+                        continue;
+                    };
 
                     for i in last_index..=index {
                         if i > 0 && i < entries.len() {
@@ -902,8 +916,11 @@ impl Parser {
                 }
                 _ => None,
             } {
-                if let Some(entries) = chart_values.get_mut(&actor_index) {
-                    entries[index] = sba_value;
+                if let Some(slot) = chart_values
+                    .get_mut(&actor_index)
+                    .and_then(|entries| entries.get_mut(index))
+                {
+                    *slot = sba_value;
                 }
             }
 
@@ -1555,6 +1572,16 @@ impl Parser {
             .link_attack(now, event.actor_index);
         self.push_logged_event(now, Message::LinkAttack(event));
         self.emit_meter_event("encounter-update");
+    }
+
+    /// An item gained in the quest. The result's rewards come just before the battle-end
+    /// event, while the encounter is still in progress.
+    pub fn on_item_gained(&mut self, event: protocol::ItemGainedEvent) {
+        if self.status != ParserStatus::InProgress {
+            return;
+        }
+        let now = Utc::now().timestamp_millis();
+        self.push_logged_event(now, Message::ItemGained(event));
     }
 
     pub fn on_part_broken(&mut self, event: protocol::PartBrokenEvent) {
@@ -2285,6 +2312,51 @@ mod tests {
         ));
 
         assert_eq!(parser.start_time(), 1_000);
+    }
+
+    #[test]
+    fn items_after_the_fight_neither_lengthen_it_nor_break_the_sba_chart() {
+        let mut parser = Parser::default();
+        let damage = |time: i64| {
+            (
+                time,
+                Message::DamageEvent(DamageEvent {
+                    source: Actor {
+                        index: 0,
+                        actor_type: 0x26a4848a,
+                        parent_index: 0,
+                        parent_actor_type: 0x26a4848a,
+                    },
+                    target: Actor {
+                        index: 1,
+                        actor_type: 0x1234,
+                        parent_index: 1,
+                        parent_actor_type: 0x1234,
+                    },
+                    damage: 100,
+                    flags: 0,
+                    action_id: ActionType::Normal(0),
+                    attack_rate: None,
+                    stun_value: None,
+                    damage_cap: None,
+                    details: None,
+                }),
+            )
+        };
+        parser.encounter.raw_event_log.push(damage(1_000));
+        parser.encounter.raw_event_log.push(damage(5_000));
+        parser.encounter.raw_event_log.push((
+            60_000,
+            Message::ItemGained(protocol::ItemGainedEvent {
+                item_id: 0x0937_0A3A,
+                count: 3,
+                reward: true,
+            }),
+        ));
+        parser.reparse();
+        assert_eq!(parser.derived_state.duration(), 4_000);
+        let chart = parser.generate_sba_chart(1_000);
+        assert!(chart.values().all(|entries| entries.len() == 5));
     }
 
     #[test]

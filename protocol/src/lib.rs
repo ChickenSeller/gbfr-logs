@@ -35,6 +35,12 @@ use serde::{Deserialize, Serialize};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\gbfr-logs";
 
+/// Name of the event an app sets to ask the hook in game process `pid` to unload. Needs no
+/// pipe, so it reaches a hook whose overlay pipe could not be opened.
+pub fn unload_event_name(pid: u32) -> String {
+    format!(r"Local\gbfr-logs-unload-{pid}")
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Actor {
     /// Index of the actor, unique in the party.
@@ -280,6 +286,16 @@ pub struct LinkAttackEvent {
     pub actor_index: u32,
 }
 
+/// An item the player gained in a quest: picked up on the way or given by its result.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ItemGainedEvent {
+    /// Item id, the key of `items.json`.
+    pub item_id: u32,
+    pub count: i32,
+    /// Given by the result screen rather than gained during the quest.
+    pub reward: bool,
+}
+
 /// An enemy's breakable part reaching zero durability.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct PartBrokenEvent {
@@ -334,6 +350,8 @@ pub enum Message {
     LinkAttack(LinkAttackEvent),
     /// A downed party member got up again (revived or auto-revived).
     OnRevive(LinkAttackEvent),
+    /// An item the player gained in the quest. Logged, but never moves the encounter's end.
+    ItemGained(ItemGainedEvent),
     /// The player pressed a copy button in the in-game overlay. Handled by the app's UI and
     /// never stored in encounter logs. Must stay after every logged variant: bincode encodes
     /// the variant index.

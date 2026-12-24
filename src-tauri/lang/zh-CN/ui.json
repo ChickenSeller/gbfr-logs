@@ -165,7 +165,8 @@
       "attack-types": "攻击类型",
       "damage-taken": "承受伤害",
       "combat-log": "战斗日志",
-      "statuses": "状态效果"
+      "statuses": "状态效果",
+      "items": "获得物品"
     },
     "attack-types": {
       "normal": "普通攻击",
@@ -209,7 +210,11 @@
       "status-removed": "{{actor}} 的 {{status}} 结束",
       "kind-status": "状态效果",
       "part-broken": "{{enemy}} 的部位被破坏",
-      "kind-partBreak": "部位破坏"
+      "kind-partBreak": "部位破坏",
+      "item-gained": "获得 {{item}} ×{{count}}",
+      "item-reward": "结算奖励 {{item}} ×{{count}}",
+      "kind-item": "获得物品",
+      "unknown-item": "未知物品 {{id}}"
     },
     "statuses": {
       "StatusDebuffGrab": "被投技抓住",
@@ -387,6 +392,14 @@
     "diagnostics": {
       "exported": "诊断文件已保存：{{path}}",
       "failed": "导出诊断文件失败：{{error}}"
+    },
+    "items-tab": {
+      "item": "物品",
+      "during-quest": "途中获得",
+      "rewards": "结算奖励",
+      "total": "合计",
+      "empty": "这一局没有记录到获得的物品。",
+      "kinds": "{{count}} 种物品"
     }
   },
   "characters": {

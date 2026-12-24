@@ -9,6 +9,7 @@ use super::config::CombatLogConfig;
 const DEFAULT_POSITION: [f32; 2] = [875.0, 25.0];
 const MIN_INTERACTIVE_ALPHA: f32 = 0.6;
 const TIME_COLOR: [f32; 4] = [0.65, 0.65, 0.65, 1.0];
+const LOOT_TITLE_COLOR: [f32; 4] = [1.0, 0.82, 0.4, 1.0];
 
 #[derive(Default)]
 pub struct CombatLogWindow {
@@ -78,6 +79,7 @@ impl CombatLogWindow {
             .build(|| {
                 ui.set_window_font_scale(config.scale);
                 let size = [config.width * config.scale, config.height * config.scale];
+                render_loot(ui, interactive, size[0]);
                 let mut child_flags = WindowFlags::empty();
                 if !interactive {
                     child_flags |= WindowFlags::NO_SCROLLBAR | WindowFlags::NO_INPUTS;
@@ -119,4 +121,37 @@ impl CombatLogWindow {
 fn rgb(color: u32) -> [f32; 4] {
     let [_, r, g, b] = color.to_be_bytes();
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+/// The latest quest's rewards and the totals, above the lines.
+fn render_loot(ui: &Ui, interactive: bool, width: f32) {
+    let Some(loot) = crate::hooks::loot::summary() else {
+        return;
+    };
+    let list = |items: &[(String, i64)]| {
+        items
+            .iter()
+            .map(|(name, count)| format!("{name}×{count}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    let wrapped = |text: &str| {
+        let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + width);
+        ui.text(text);
+    };
+    ui.text_colored(
+        LOOT_TITLE_COLOR,
+        format!(
+            "第 {} 局获得{}",
+            loot.quests,
+            if loot.in_progress { "（进行中）" } else { "" }
+        ),
+    );
+    wrapped(&if loot.last.is_empty() { "—".to_string() } else { list(&loot.last) });
+    ui.text_colored(LOOT_TITLE_COLOR, format!("累计 {} 局", loot.quests));
+    wrapped(&list(&loot.totals));
+    if interactive && ui.small_button("清空掉落记录") {
+        crate::hooks::loot::clear();
+    }
+    ui.separator();
 }

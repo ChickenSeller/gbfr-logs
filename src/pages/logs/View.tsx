@@ -25,6 +25,7 @@ import { Link, useParams } from "react-router-dom";
 
 import { AttackCompositionTable } from "@/components/AttackCompositionTable";
 import { CombatLogTab } from "@/components/CombatLogTab";
+import { ItemsTab } from "@/components/ItemsTab";
 import { DamageTakenTable } from "@/components/DamageTakenTable";
 import { StatusEffectsTable } from "@/components/StatusEffectsTable";
 import { Table as MeterTable } from "@/components/Table";
@@ -462,6 +463,7 @@ export const ViewPage = () => {
             <Tabs.Tab value="damage-taken">{t("ui.logs.damage-taken")}</Tabs.Tab>
             <Tabs.Tab value="statuses">{t("ui.logs.statuses")}</Tabs.Tab>
             <Tabs.Tab value="combat-log">{t("ui.logs.combat-log")}</Tabs.Tab>
+            <Tabs.Tab value="items">{t("ui.logs.items")}</Tabs.Tab>
             <Tabs.Tab value="sba">{t("ui.logs.sba-chart")}</Tabs.Tab>
             <Tabs.Tab value="equipment" disabled={playerData.length === 0}>
               {t("ui.logs.equipment")}
@@ -550,6 +552,7 @@ export const ViewPage = () => {
               />
             )}
           </Tabs.Panel>
+          <Tabs.Panel value="items">{id && <ItemsTab id={id} />}</Tabs.Panel>
           <Tabs.Panel value="sba">
             <Group mt="20" gap="xs">
               <Text size="sm">{t("ui.logs.sba-chart")}</Text>

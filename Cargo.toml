@@ -7,3 +7,11 @@ members = [
 
 [profile.release.package.hook]
 strip = true
+
+# tao 0.16.7 hands Windows pointers into buffers it has already dropped: SetWindowTheme on
+# every window, and SetMenuItemInfoW whenever a tray item is renamed (found with page heap).
+# It also counts its event loop runner with an Rc that tauri 1 clones from any
+# thread with every Window (emit from a worker), which raced and freed the runner. Patched copy
+# until the app moves to a tao without them.
+[patch.crates-io]
+tao = { path = "patches/tao" }
