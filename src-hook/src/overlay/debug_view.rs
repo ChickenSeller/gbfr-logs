@@ -539,8 +539,16 @@ fn draw_status(
         if camera_ok { "正常" } else { "读取失败" },
     );
     let draw = ui.get_background_draw_list();
-    draw.add_text([11.0, 9.0], SHADOW_COLOR, &text);
-    draw.add_text([10.0, 8.0], ImColor32::from_rgba(255, 255, 255, 220), &text);
+    let mut x = 10.0;
+    // The game's frame rate first, in its own colour.
+    if let Some(fps) = super::fps::current() {
+        let fps_text = format!("{fps:.0} FPS");
+        draw.add_text([x + 1.0, 9.0], SHADOW_COLOR, &fps_text);
+        draw.add_text([x, 8.0], super::fps::color(fps), &fps_text);
+        x += ui.calc_text_size(&fps_text)[0] + ui.calc_text_size("  ")[0];
+    }
+    draw.add_text([x + 1.0, 9.0], SHADOW_COLOR, &text);
+    draw.add_text([x, 8.0], ImColor32::from_rgba(255, 255, 255, 220), &text);
 }
 
 /// Occlusion tests per frame above which hidden terrain is not culled, to keep the frame rate.

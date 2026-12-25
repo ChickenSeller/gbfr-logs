@@ -114,13 +114,17 @@ const WALK_UNTIL: f32 = 12.0;
 const IDLE_ACTION: &str = "ExActWait";
 const IDLE_FOR: Duration = Duration::from_secs(1);
 /// An idle character is walked in from this close, and on until `CLOSE_UNTIL`: full auto also
-/// idles inside `WALK_UNTIL` (seen: 19 s at 8.8 m and at 10.6 m), attacking from about 5 m.
-const CLOSE_FROM: f32 = 6.0;
-const CLOSE_UNTIL: f32 = 4.0;
+/// idles inside `WALK_UNTIL` (seen: 19 s at 8.8 m and at 10.6 m), attacking from about 5 m; it
+/// also idled 10-17 s at 5-6 m.
+const CLOSE_FROM: f32 = 4.5;
+const CLOSE_UNTIL: f32 = 3.0;
 /// The action of a character running; anything else ends a walk to close in (it attacks).
 const RUN_ACTION: &str = "ExActRun";
 /// Enemies this far above or below are out of reach (seen: one 211 m under the arena).
 const REACH_HEIGHT: f32 = 30.0;
+/// A target this far above is in the air (seen: a dragon flying 11.8 m up): walking under it
+/// gets nothing, as full auto only idles there and dodges back out until it lands.
+const AIRBORNE: f32 = 6.0;
 /// How often the steering is worked out again.
 const EVERY: Duration = Duration::from_millis(250);
 /// How long one steer holds; renewed every `EVERY`, so it lapses on its own if ticks stop.
@@ -135,6 +139,13 @@ const MOVED_BY: f32 = 2.0;
 const STALL: Duration = Duration::from_secs(3);
 /// How long walking stays off after giving up.
 const REST: Duration = Duration::from_secs(8);
+/// A walk that stalls while running (or idle) ran into something: 790 of 900 stalls in a night
+/// were the character running straight at its target and stopping dead under an enemy on a ledge,
+/// with full auto idling there too. It first runs off at this angle, one side and then the other.
+const DETOUR_ANGLE: f32 = 75.0;
+const DETOUR_FOR: Duration = Duration::from_millis(1500);
+/// Detours one walk tries before it is given up.
+const DETOURS: u8 = 2;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -156,6 +167,14 @@ struct State {
     /// The rest began while full auto was doing something (attacking, casting): it ends as soon
     /// as the character stands idle, not 8 s later (90 s of idling far off in 12 quests).
     rest_until_idle: bool,
+    /// Running off to one side (+1 left of the target, -1 right) until then.
+    detour: Option<(Instant, f32)>,
+    /// Detours this walk has tried.
+    detours: u8,
+    /// The side the next detour takes; alternates, so a wall is tried from both ends.
+    detour_side: f32,
+    /// The target is in the air: no walks until it comes down.
+    airborne: bool,
     /// DIAGNOSTIC: when the last status line was written.
     reported: Option<Instant>,
     /// DIAGNOSTIC: where the character was at the last status line.
@@ -171,6 +190,10 @@ static STATE: Mutex<State> = Mutex::new(State {
     closing: false,
     held: false,
     rest_until_idle: false,
+    detour: None,
+    detours: 0,
+    detour_side: 1.0,
+    airborne: false,
     reported: None,
     reported_at: None,
 });
@@ -186,6 +209,8 @@ pub fn set_enabled(enabled: bool) {
 
 fn stop(state: &mut State) {
     state.closing = false;
+    state.detour = None;
+    state.detours = 0;
     if state.walking.take().is_some() {
         crate::overlay::gamepad::stop_steering();
         pads_in_background(false);
@@ -261,6 +286,14 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// The distance seen from above (y is up).
 fn ground_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// A point off to one side of the way from `from` to `to`, `DETOUR_ANGLE` from it on the ground
+/// (`side` +1 turns left, -1 right, seen from above with y up).
+fn detour_point(from: [f32; 3], to: [f32; 3], side: f32) -> [f32; 3] {
+    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
+    let (sin, cos) = (side * DETOUR_ANGLE).to_radians().sin_cos();
+    [from[0] + dx * cos - dz * sin, to[1], from[2] + dx * sin + dz * cos]
 }
 
 /// The stick (x, y) pointing from `from` to `to` on the ground, relative to the camera looking
@@ -394,8 +427,9 @@ pub fn tick() {
             .as_ref()
             .map_or_else(|| "?".to_string(), |(id, name)| format!("{name}#{id}"));
         info!(
-            "Enhanced AI status: target {:.1} m, enemy {}, move point {}, enemies {}, walking {walking}, resting {}, action {action}, hits {}, bools {}",
+            "Enhanced AI status: target {:.1} m (height {:+.1}), enemy {}, move point {}, enemies {}, walking {walking}, resting {}, action {action}, hits {}, bools {}",
             far,
+            point[1] - me[1],
             enemy.as_deref().unwrap_or("none"),
             move_point.map_or("none".to_string(), |p| format!("{:.1} m", ground_distance(me, p))),
             characters.iter().filter(|c| c.kind == Kind::Enemy).count(),
@@ -430,6 +464,20 @@ pub fn tick() {
         }
         state.resting = None;
     }
+    let airborne = point[1] - me[1] > AIRBORNE;
+    if airborne != state.airborne {
+        state.airborne = airborne;
+        info!(
+            "Enhanced AI: {}'s target is {} ({:+.1} m)",
+            character.class,
+            if airborne { "in the air; not walking to it until it lands" } else { "back on the ground" },
+            point[1] - me[1],
+        );
+    }
+    if airborne {
+        stop(&mut state);
+        return;
+    }
     let start_from = if idle { CLOSE_FROM } else { WALK_FROM };
     let until = if state.closing { CLOSE_UNTIL } else { WALK_UNTIL };
     // Closing in ends once full auto does something itself (attacks, dodges).
@@ -453,11 +501,46 @@ pub fn tick() {
         return;
     }
     if walking {
+        if let Some((until, side)) = state.detour {
+            if now < until {
+                let Some((eye, target)) = crate::overlay::debug_view::camera_eye_target() else {
+                    return;
+                };
+                let aim = detour_point(me, point, side);
+                if let Some((x, y)) = stick_toward(me, aim, eye, target) {
+                    crate::overlay::gamepad::steer(x, y, STEER_MS);
+                }
+                return;
+            }
+            // Back toward the target, with a fresh stall timer.
+            state.detour = None;
+            state.moving = Some((far, point, now));
+        }
         match state.moving {
             Some((was, target_at, _))
                 if was - far >= MOVED_BY || distance(target_at, point) >= MOVED_BY =>
             {
                 state.moving = Some((far, point, now))
+            }
+            Some((_, _, since))
+                if now.duration_since(since) >= STALL
+                    && state.detours < DETOURS
+                    && current_action
+                        .as_ref()
+                        .is_some_and(|(_, name)| name == RUN_ACTION || name == IDLE_ACTION) =>
+            {
+                let side = state.detour_side;
+                state.detour_side = -side;
+                state.detours += 1;
+                state.detour = Some((now + DETOUR_FOR, side));
+                info!(
+                    "Enhanced AI: {} is blocked {far:.1} m from its target (height {:+.1}); going round to the {} ({}/{DETOURS})",
+                    character.class,
+                    point[1] - me[1],
+                    if side > 0.0 { "left" } else { "right" },
+                    state.detours,
+                );
+                return;
             }
             Some((_, _, since)) if now.duration_since(since) >= STALL => {
                 // Something holds it (an attack it is in, the start of a quest, a wall): leave it
@@ -512,6 +595,18 @@ mod tests {
     fn crc32_matches_the_game_keys() {
         assert_eq!(crc32("123456789"), 0xCBF4_3926);
         assert_eq!(crc32("IsSuperAssistMode"), SUPER_ASSIST);
+    }
+
+    #[test]
+    fn detours_turn_off_the_way_both_ways() {
+        let (from, to) = ([0.0; 3], [0.0, 0.0, 10.0]);
+        for side in [1.0, -1.0] {
+            let p = detour_point(from, to, side);
+            let angle = (p[0].atan2(p[2]).to_degrees()).abs();
+            assert!((angle - DETOUR_ANGLE).abs() < 0.01, "{angle}");
+            assert!((ground_distance(from, p) - 10.0).abs() < 0.01);
+        }
+        assert!(detour_point(from, to, 1.0)[0] * detour_point(from, to, -1.0)[0] < 0.0);
     }
 
     #[test]

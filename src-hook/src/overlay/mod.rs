@@ -22,6 +22,7 @@ pub(crate) mod debug_view;
 mod dinput;
 mod enemy_hp;
 mod feed;
+mod fps;
 mod fonts;
 pub(crate) mod gamepad;
 mod hotkey;
@@ -293,6 +294,7 @@ impl OverlayRenderLoop {
                 if self.section(ui, "combat_log", "战斗日志") {
                     self.render_combat_log_settings(ui);
                 }
+
                 let settings_title = settings
                     .map(|settings| settings.labels.title.clone())
                     .filter(|title| !title.is_empty())
@@ -405,6 +407,7 @@ impl OverlayRenderLoop {
             }
             ui.checkbox(window_label(window), self.config.window_shown_mut(window));
         }
+
     }
 
     fn render_combat_log_settings(&mut self, ui: &imgui::Ui) {
@@ -729,6 +732,7 @@ impl ImguiRenderLoop for OverlayRenderLoop {
             self.combat_log.replace();
             self.plugins.replace();
         }
+        fps::frame();
 
         if self.config.show_meter {
             let state = self.snapshot.as_ref().map(|snapshot| &snapshot.state);
