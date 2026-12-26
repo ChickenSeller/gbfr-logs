@@ -855,7 +855,7 @@ fn render_enhanced_ai(ui: &Ui, interactive: bool, config: &mut PluginsConfig) {
         ui.checkbox("全自动时自动靠近敌人", &mut config.enhanced_ai);
         if ui.is_item_hovered() {
             ui.tooltip_text(
-                "全自动战斗时，角色离目标太远（20 米以上）会原地发呆。\n开启后会自动朝目标移动，靠近到 12 米以内再交还给全自动。\n连着手柄时推左摇杆，否则按 WASD；你自己推摇杆或按移动键时以你为准。",
+                "全自动战斗时，角色离目标太远（20 米以上）或站着发呆时，自动朝目标移动；\n靠近到 3 米左右，或全自动开始攻击、闪避时，再交还给全自动。\n被挡住时先从两侧绕行；目标飞在空中时不过去。\n连着手柄时推左摇杆，否则按 WASD；你自己推摇杆或按移动键时以你为准。",
             );
         }
     } else if config.enhanced_ai {
