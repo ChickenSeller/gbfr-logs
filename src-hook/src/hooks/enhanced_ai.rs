@@ -1,14 +1,20 @@
 //! Plugin 增强AI: in full auto, walks the player's character back to its target when it is far.
 //!
 //! In full auto (the game's "super assist" mode, blackboard bool `IsSuperAssistMode`) the
-//! player's character runs the assist state machines, which imitate a player's attack inputs but
-//! never walk: once the target is beyond an attack's own lunge, the character stands idle. Party
-//! members run other state machines, which do walk (`BT::AIMoveAction`); the player's never do.
+//! player's character runs the same AI as the allies (`ExPlayerAI` with the shared `playerai_*`
+//! behavior trees); the game sets the bool each frame on the local player's character only
+//! (0x1409ECC80). That AI often stands idle out of reach, the allies too: in one quest an ally
+//! stood idle 8 m or more from any enemy 10% of the time and was 20 m off 17% of it. Writing the
+//! bool false left the player's character idle 20 m off as before, so there is no better AI to
+//! switch to; this plugin moves the character instead.
 //!
 //! While this plugin is on and the character is in full auto and farther than `WALK_FROM` from
 //! its target enemy, the left stick (pad connected) or the move keys (no pad) are held toward the
 //! enemy (measured on the ground), relative to the game camera. Within `WALK_UNTIL` the walk
-//! goes on as a close-in, down to `CLOSE_UNTIL` or until full auto does something itself.
+//! goes on as a close-in, down to where the character hits from (see `REACH_SAMPLES`) or until
+//! full auto does something itself or hits. Standing idle, or still and hitting nothing in a
+//! dodge or a swing (`STUCK_ACTIONS`), starts a close-in from nearer. A close-in that stops
+//! getting closer is against the enemy's body and ends (`TOUCH_FOR`).
 //! The target enemy is the one nearest the AI move point (blackboard vector 0xDE2BB15E, the point
 //! `AIMoveAction` type 4 walks to), or the nearest enemy when it is not set; the point itself
 //! trails the enemy and is not walked to. A walk that does not move the character for `STALL` is
@@ -31,10 +37,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use log::{info, warn};
 use hudhook::windows::Win32::System::Memory::{
     VirtualProtect, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS,
 };
+use log::{info, warn};
 
 use crate::process::Process;
 
@@ -65,13 +71,19 @@ fn pads_in_background(on: bool) {
     if mask == 0 {
         return;
     }
-    let value = if on { CLEAR_WHEN_MINIMIZED } else { CLEAR_IN_BACKGROUND };
+    let value = if on {
+        CLEAR_WHEN_MINIMIZED
+    } else {
+        CLEAR_IN_BACKGROUND
+    };
     if read_process_value::<u8>(mask as *const u8) == Some(value) {
         return;
     }
     unsafe {
         let mut old = PAGE_PROTECTION_FLAGS(0);
-        if let Err(error) = VirtualProtect(mask as *const c_void, 1, PAGE_EXECUTE_READWRITE, &mut old) {
+        if let Err(error) =
+            VirtualProtect(mask as *const c_void, 1, PAGE_EXECUTE_READWRITE, &mut old)
+        {
             warn!("Enhanced AI: could not change the pad clear test: {error}");
             return;
         }
@@ -120,13 +132,43 @@ const IDLE_FOR: Duration = Duration::from_millis(500);
 /// also idled 10-17 s at 5-6 m.
 const CLOSE_FROM: f32 = 4.5;
 const CLOSE_UNTIL: f32 = 3.0;
+/// Full auto also stands still in these, hitting nothing, as long as it idles: a dodge it
+/// waits out on the spot, a swing at the air. Of ~15 h of standing 2 s or more without a hit
+/// at a move point, 2100 s were in `ExActAvoid` and 1600 s in `ExActAtkSingle`, against 1700 s
+/// in `ExActWait`; most lasted 2-5 s. Standing in one this long beyond `CLOSE_FROM`, within
+/// `STILL_WITHIN` and without a hit, starts a close-in like idling does. `ExActAtkFall` too:
+/// after a plunge it stood 2-3 s at 8-16 m, seven times in one quest.
+const STUCK_ACTIONS: [&str; 3] = ["ExActAvoid", "ExActAtkSingle", "ExActAtkFall"];
+/// Stuck is closer than idle: a swing that hits nothing is out of reach (seen: 3 s at 4.3 m);
+/// a big enemy's body ends the close-in within `TOUCH_FOR`.
+const STUCK_FROM: f32 = 3.5;
+/// Where a character hits from depends on it and on the enemy's size (distances are to the
+/// enemy's middle): median ground distance at a hit, by quest, was 9.6-11 m for Pl0700 (Ferry
+/// fights from range), 5.3-5.8 m for Pl0800 and Pl1400 against the large Em18xx, 1.5-2.6 m for
+/// Pl1400 against smaller ones. Closing Pl0700 in to 3 m left it idling at 0.5-2 m, and pushing
+/// it closer during its 8-15 m swings broke its strings. So a close-in stops at the median
+/// distance of the character's last `REACH_SAMPLES` hits (once it has `REACH_MIN`), and idle and
+/// stuck start beyond it.
+const REACH_SAMPLES: usize = 64;
+const REACH_MIN: usize = 8;
+const IDLE_BEYOND: f32 = 1.5;
+const STUCK_BEYOND: f32 = 1.0;
+const STUCK_FOR: Duration = Duration::from_millis(1000);
+const STILL_WITHIN: f32 = 0.5;
+/// A close-in that has come no `CLOSER_BY` nearer and moved the character no `STILL_WITHIN`
+/// for this long is against the enemy's body (a big boss is measured from its middle: walks
+/// stood 3 s pushing at 3.2-4.3 m, then rested 8 s) or in an action that holds it: it ends there
+/// and starts again no sooner than `PAUSE` later.
+const TOUCH_FOR: Duration = Duration::from_millis(750);
+const CLOSER_BY: f32 = 0.3;
+const PAUSE: Duration = Duration::from_millis(1500);
 /// The action of a character running; anything else ends a walk to close in (it attacks).
 const RUN_ACTION: &str = "ExActRun";
 /// Enemies this far above or below are out of reach (seen: one 211 m under the arena).
 const REACH_HEIGHT: f32 = 30.0;
-/// A target this far above is in the air (seen: a dragon flying 11.8 m up): walking under it
-/// gets nothing, as full auto only idles there and dodges back out until it lands.
-const AIRBORNE: f32 = 6.0;
+// A target in the air is walked to like any other: full auto attacks one hovering 11 m up
+// from close by (Pl0700 attacked 36% of the time within 5 m, 10-15% farther off), and stood
+// 15 s at 8 m while walks to flying targets were held back.
 /// How often the steering is worked out again.
 const EVERY: Duration = Duration::from_millis(250);
 /// How long one steer holds; renewed every `EVERY`, so it lapses on its own if ticks stop.
@@ -163,6 +205,21 @@ struct State {
     idle_since: Option<Instant>,
     /// The walk closes in on an idle character, down to `CLOSE_UNTIL`.
     closing: bool,
+    /// Since when, where and at which hit total the character has stood still.
+    still: Option<(Instant, [f32; 3], u32)>,
+    /// The action a close-in started in when the character was stuck in it: staying in it is
+    /// not full auto acting, leaving it once is.
+    started_in: Option<u32>,
+    /// Hits by the character when the walk began: a close-in ends once it hits something.
+    walk_hits: u32,
+    /// How near the target was, where the character was, and when, the last time a close-in
+    /// got somewhere.
+    closer: Option<(f32, [f32; 3], Instant)>,
+    /// The character the reach samples are of, the hit total last seen, and how far its target
+    /// was at its last hits.
+    reach_of: usize,
+    seen_hits: u32,
+    reach: Vec<f32>,
     /// Full auto has no move point: the game holds the character (a phase change, the start of
     /// a quest). Walks then stalled 249 times in 257; they wait for the point to come back.
     held: bool,
@@ -175,8 +232,6 @@ struct State {
     detours: u8,
     /// The side the next detour takes; alternates, so a wall is tried from both ends.
     detour_side: f32,
-    /// The target is in the air: no walks until it comes down.
-    airborne: bool,
     /// DIAGNOSTIC: when the last status line was written.
     reported: Option<Instant>,
     /// DIAGNOSTIC: where the character was at the last status line.
@@ -190,12 +245,18 @@ static STATE: Mutex<State> = Mutex::new(State {
     resting: None,
     idle_since: None,
     closing: false,
+    still: None,
+    started_in: None,
+    walk_hits: 0,
+    closer: None,
+    reach_of: 0,
+    seen_hits: 0,
+    reach: Vec::new(),
     held: false,
     rest_until_idle: false,
     detour: None,
     detours: 0,
     detour_side: 1.0,
-    airborne: false,
     reported: None,
     reported_at: None,
 });
@@ -211,6 +272,8 @@ pub fn set_enabled(enabled: bool) {
 
 fn stop(state: &mut State) {
     state.closing = false;
+    state.started_in = None;
+    state.closer = None;
     state.detour = None;
     state.detours = 0;
     if state.walking.take().is_some() {
@@ -286,6 +349,16 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// The distance seen from above (y is up).
+/// The middle one of distances, once there are `REACH_MIN`.
+fn median(of: &[f32]) -> Option<f32> {
+    if of.len() < REACH_MIN {
+        return None;
+    }
+    let mut sorted = of.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    Some(sorted[sorted.len() / 2])
+}
+
 fn ground_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
@@ -295,12 +368,21 @@ fn ground_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 fn detour_point(from: [f32; 3], to: [f32; 3], side: f32) -> [f32; 3] {
     let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
     let (sin, cos) = (side * DETOUR_ANGLE).to_radians().sin_cos();
-    [from[0] + dx * cos - dz * sin, to[1], from[2] + dx * sin + dz * cos]
+    [
+        from[0] + dx * cos - dz * sin,
+        to[1],
+        from[2] + dx * sin + dz * cos,
+    ]
 }
 
 /// The stick (x, y) pointing from `from` to `to` on the ground, relative to the camera looking
 /// from `eye` at `target` (y is up; stick up is the camera's forward, stick right its right).
-fn stick_toward(from: [f32; 3], to: [f32; 3], eye: [f32; 3], target: [f32; 3]) -> Option<(i16, i16)> {
+fn stick_toward(
+    from: [f32; 3],
+    to: [f32; 3],
+    eye: [f32; 3],
+    target: [f32; 3],
+) -> Option<(i16, i16)> {
     let (fx, fz) = (target[0] - eye[0], target[2] - eye[2]);
     let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
     let (flen, dlen) = ((fx * fx + fz * fz).sqrt(), (dx * dx + dz * dz).sqrt());
@@ -319,11 +401,14 @@ fn stick_toward(from: [f32; 3], to: [f32; 3], eye: [f32; 3], target: [f32; 3]) -
 /// DIAGNOSTIC: the actor whose hits are counted (the full-auto character) and its hit count.
 static HIT_ACTOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Hits by the full-auto character so far: a character hitting something is not stuck.
+static HIT_TOTAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// DIAGNOSTIC: called for every damage event with the hitting member's own actor.
+/// Called for every damage event with the hitting member's own actor.
 pub fn count_hit(actor: usize) {
     if actor != 0 && actor == HIT_ACTOR.load(Ordering::Relaxed) {
         HITS.fetch_add(1, Ordering::Relaxed);
+        HIT_TOTAL.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -342,10 +427,13 @@ pub fn tick() {
     state.at = Some(now);
     let (_, characters) = entities::characters();
     // The full-auto character: the player's, the only one the game puts in full auto.
-    let full_auto = characters.iter().filter(|c| c.kind == Kind::Player).find_map(|c| {
-        let board = c.instance + super::rtti::base_offset(c.instance, "ExBlackBoard")?;
-        (board_value::<u8>(board + BOOLS, SUPER_ASSIST, BOOL_VALUE)? != 0).then_some((c, board))
-    });
+    let full_auto = characters
+        .iter()
+        .filter(|c| c.kind == Kind::Player)
+        .find_map(|c| {
+            let board = c.instance + super::rtti::base_offset(c.instance, "ExBlackBoard")?;
+            (board_value::<u8>(board + BOOLS, SUPER_ASSIST, BOOL_VALUE)? != 0).then_some((c, board))
+        });
     let Some((character, board)) = full_auto else {
         stop(&mut state);
         return;
@@ -381,14 +469,46 @@ pub fn tick() {
     let far = ground_distance(me, point);
     let walking = state.walking == Some(character.instance);
     let current_action = super::actions::current(character.instance);
-    if current_action.as_ref().is_some_and(|(_, name)| name == IDLE_ACTION) {
+    if current_action
+        .as_ref()
+        .is_some_and(|(_, name)| name == IDLE_ACTION)
+    {
         state.idle_since.get_or_insert(now);
     } else {
         state.idle_since = None;
     }
-    let idle = state.idle_since.is_some_and(|since| now.duration_since(since) >= IDLE_FOR);
+    let idle = state
+        .idle_since
+        .is_some_and(|since| now.duration_since(since) >= IDLE_FOR);
+    let hit_total = HIT_TOTAL.load(Ordering::Relaxed);
+    match state.still {
+        Some((_, at, hits)) if hits == hit_total && ground_distance(at, me) < STILL_WITHIN => {}
+        _ => state.still = Some((now, me, hit_total)),
+    }
+    if state.reach_of != character.instance {
+        state.reach_of = character.instance;
+        state.reach.clear();
+        state.seen_hits = hit_total;
+    }
+    if state.seen_hits != hit_total {
+        state.seen_hits = hit_total;
+        if state.reach.len() >= REACH_SAMPLES {
+            state.reach.remove(0);
+        }
+        state.reach.push(far);
+    }
+    let close_until = median(&state.reach).map_or(CLOSE_UNTIL, |m| m.max(CLOSE_UNTIL));
+    let stuck = current_action
+        .as_ref()
+        .is_some_and(|(_, name)| STUCK_ACTIONS.contains(&name.as_str()))
+        && state
+            .still
+            .is_some_and(|(since, _, _)| now.duration_since(since) >= STUCK_FOR);
     // DIAGNOSTIC: what the character does and how far everything is, once a second.
-    if state.reported.map_or(true, |at| now.duration_since(at) >= Duration::from_secs(1)) {
+    if state
+        .reported
+        .map_or(true, |at| now.duration_since(at) >= Duration::from_secs(1))
+    {
         state.reported = Some(now);
         // Which way the character went since the last line, against the way to its target, and
         // the stick a walk would push with the camera now.
@@ -424,7 +544,13 @@ pub fn tick() {
             "Enhanced AI heading: {}; {steer}",
             heading.as_deref().unwrap_or("still"),
         );
-        let enemy = nearest_enemy.map(|e| format!("{:.1} m (height {:+.1})", ground_distance(me, e), e[1] - me[1]));
+        let enemy = nearest_enemy.map(|e| {
+            format!(
+                "{:.1} m (height {:+.1})",
+                ground_distance(me, e),
+                e[1] - me[1]
+            )
+        });
         let action = current_action
             .as_ref()
             .map_or_else(|| "?".to_string(), |(id, name)| format!("{name}#{id}"));
@@ -443,6 +569,32 @@ pub fn tick() {
                 .collect::<Vec<_>>()
                 .join(" "),
         );
+        // DIAGNOSTIC: the allies, run by the same AI without full auto, for comparison.
+        let allies: Vec<String> = characters
+            .iter()
+            .filter(|c| c.kind == Kind::Player && c.instance != character.instance)
+            .filter_map(|c| {
+                let at = position(c.instance)?;
+                let enemy = nearest(at).map_or("none".to_string(), |e| {
+                    format!("{:.1} m", ground_distance(at, e))
+                });
+                let board = c.instance + super::rtti::base_offset(c.instance, "ExBlackBoard")?;
+                let point = board_value::<[f32; 4]>(board + VECTORS, MOVE_POINT, VECTOR_VALUE)
+                    .filter(|v| v[..3].iter().any(|x| *x != 0.0))
+                    .map_or("none".to_string(), |v| {
+                        format!("{:.1} m", ground_distance(at, [v[0], v[1], v[2]]))
+                    });
+                let action = super::actions::current(c.instance)
+                    .map_or("?".to_string(), |(id, name)| format!("{name}#{id}"));
+                Some(format!(
+                    "{} enemy {enemy}, move point {point}, action {action}",
+                    c.class
+                ))
+            })
+            .collect();
+        if !allies.is_empty() {
+            info!("Enhanced AI allies: {}", allies.join("; "));
+        }
     }
     if move_point.is_none() {
         if !state.held {
@@ -461,37 +613,60 @@ pub fn tick() {
         state.resting = None;
     }
     if !walking && state.resting.is_some_and(|until| now < until) {
-        if !(state.rest_until_idle && idle) {
+        // Stuck ends it too: a rest after a stall at a quest's start held the character 4 s in
+        // a dodge at 30 m.
+        if !(state.rest_until_idle && (idle || stuck)) {
             return;
         }
         state.resting = None;
     }
-    let airborne = point[1] - me[1] > AIRBORNE;
-    if airborne != state.airborne {
-        state.airborne = airborne;
-        info!(
-            "Enhanced AI: {}'s target is {} ({:+.1} m)",
-            character.class,
-            if airborne { "in the air; not walking to it until it lands" } else { "back on the ground" },
-            point[1] - me[1],
-        );
-    }
-    if airborne {
-        stop(&mut state);
-        return;
-    }
-    let start_from = if idle { CLOSE_FROM } else { WALK_FROM };
+    let start_from = if idle {
+        CLOSE_FROM.max(close_until + IDLE_BEYOND)
+    } else if stuck {
+        STUCK_FROM.max(close_until + STUCK_BEYOND)
+    } else {
+        WALK_FROM
+    };
     if walking && !state.closing && far < WALK_UNTIL {
         state.closing = true;
     }
-    let until = if state.closing { CLOSE_UNTIL } else { WALK_UNTIL };
+    let until = if state.closing {
+        close_until
+    } else {
+        WALK_UNTIL
+    };
     // Closing in ends once full auto does something itself (attacks, dodges).
-    let acting = current_action
-        .as_ref()
-        .is_some_and(|(_, name)| name != IDLE_ACTION && name != RUN_ACTION);
-    if walking && state.closing && acting {
+    if current_action.as_ref().map(|(id, _)| *id) != state.started_in {
+        state.started_in = None;
+    }
+    let acting = current_action.as_ref().is_some_and(|(id, name)| {
+        name != IDLE_ACTION && name != RUN_ACTION && state.started_in != Some(*id)
+    });
+    if walking && state.closing && (acting || hit_total != state.walk_hits) {
         stop(&mut state);
         return;
+    }
+    if walking && state.closing {
+        match state.closer {
+            Some((was, at, _))
+                if was - far >= CLOSER_BY || ground_distance(at, me) >= STILL_WITHIN =>
+            {
+                state.closer = Some((far, me, now))
+            }
+            Some((_, _, since)) if now.duration_since(since) >= TOUCH_FOR => {
+                info!(
+                    "Enhanced AI: {} got no closer than {far:.1} m; leaving it to full auto [action {}]",
+                    character.class,
+                    current_action.as_ref().map_or("?", |(_, name)| name.as_str()),
+                );
+                stop(&mut state);
+                state.resting = Some(now + PAUSE);
+                state.rest_until_idle = false;
+                return;
+            }
+            Some(_) => {}
+            None => state.closer = Some((far, me, now)),
+        }
     }
     if (!walking && far <= start_from) || (walking && far < until) {
         if walking {
@@ -499,7 +674,11 @@ pub fn tick() {
                 "Enhanced AI: {} reached its target ({far:.1} m) [{}; {}]",
                 character.class,
                 crate::overlay::gamepad::take_steer_stats(),
-                if game_in_foreground() { "foreground" } else { "background" },
+                if game_in_foreground() {
+                    "foreground"
+                } else {
+                    "background"
+                },
             );
         }
         stop(&mut state);
@@ -578,11 +757,28 @@ pub fn tick() {
     };
     crate::overlay::gamepad::steer(x, y, STEER_MS);
     if !walking {
-        state.closing = idle && far <= WALK_FROM;
+        state.closing = (idle || stuck) && far <= WALK_FROM;
+        state.walk_hits = hit_total;
+        state.started_in = if stuck {
+            current_action.as_ref().map(|(id, _)| *id)
+        } else {
+            None
+        };
         info!(
-            "Enhanced AI: {} is {far:.1} m from its target{}: walking to it by {}",
+            "Enhanced AI: {} is {far:.1} m from its target{}: walking to it by {} (closing to {close_until:.1} m)",
             character.class,
-            if idle { " and idle" } else { "" },
+            if idle {
+                " and idle".to_string()
+            } else if stuck {
+                format!(
+                    " and stuck in {}",
+                    current_action
+                        .as_ref()
+                        .map_or("?", |(_, name)| name.as_str())
+                )
+            } else {
+                String::new()
+            },
             crate::overlay::gamepad::steer_via()
         );
         state.walking = Some(character.instance);
@@ -595,6 +791,13 @@ pub fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach_is_the_median_once_there_are_enough_hits() {
+        assert_eq!(median(&[5.0; REACH_MIN - 1]), None);
+        let hits = [9.0, 1.0, 12.0, 10.0, 11.0, 3.0, 10.5, 9.5, 30.0];
+        assert_eq!(median(&hits), Some(10.0));
+    }
 
     #[test]
     fn crc32_matches_the_game_keys() {
@@ -619,10 +822,19 @@ mod tests {
         let eye = [0.0, 2.0, -5.0];
         let target = [0.0, 2.0, 0.0];
         // Straight ahead of the camera: stick up.
-        assert_eq!(stick_toward([0.0; 3], [0.0, 0.0, 10.0], eye, target), Some((0, 32000)));
+        assert_eq!(
+            stick_toward([0.0; 3], [0.0, 0.0, 10.0], eye, target),
+            Some((0, 32000))
+        );
         // Behind: stick down.
-        assert_eq!(stick_toward([0.0; 3], [0.0, 0.0, -10.0], eye, target), Some((0, -32000)));
+        assert_eq!(
+            stick_toward([0.0; 3], [0.0, 0.0, -10.0], eye, target),
+            Some((0, -32000))
+        );
         // To the side (+x): the camera's left, as the game's runs showed.
-        assert_eq!(stick_toward([0.0; 3], [10.0, 0.0, 0.0], eye, target), Some((-32000, 0)));
+        assert_eq!(
+            stick_toward([0.0; 3], [10.0, 0.0, 0.0], eye, target),
+            Some((-32000, 0))
+        );
     }
 }
