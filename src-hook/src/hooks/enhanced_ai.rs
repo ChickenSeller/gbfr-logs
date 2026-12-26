@@ -7,7 +7,8 @@
 //!
 //! While this plugin is on and the character is in full auto and farther than `WALK_FROM` from
 //! its target enemy, the left stick (pad connected) or the move keys (no pad) are held toward the
-//! enemy (measured on the ground), relative to the game camera, until it is within `WALK_UNTIL`.
+//! enemy (measured on the ground), relative to the game camera. Within `WALK_UNTIL` the walk
+//! goes on as a close-in, down to `CLOSE_UNTIL` or until full auto does something itself.
 //! The target enemy is the one nearest the AI move point (blackboard vector 0xDE2BB15E, the point
 //! `AIMoveAction` type 4 walks to), or the nearest enemy when it is not set; the point itself
 //! trails the enemy and is not walked to. A walk that does not move the character for `STALL` is
@@ -107,12 +108,13 @@ const MOVE_POINT: u32 = 0xDE2B_B15E;
 
 /// Farther than this from the move point, the character is walked to it.
 const WALK_FROM: f32 = 20.0;
-/// Walking stops within this (a walk to close in goes on to `CLOSE_UNTIL`).
+/// Within this a walk from afar turns into a close-in (on to `CLOSE_UNTIL`). Stopping here left
+/// full auto idle at 12 m: 1017 of 1845 idle walks in a night came right after such a stop.
 const WALK_UNTIL: f32 = 12.0;
 /// The action a character idles in. Full auto stops attacking well inside `WALK_FROM` (seen:
 /// idle at 14-17 m), so idling this long beyond `CLOSE_FROM` starts a walk too.
 const IDLE_ACTION: &str = "ExActWait";
-const IDLE_FOR: Duration = Duration::from_secs(1);
+const IDLE_FOR: Duration = Duration::from_millis(500);
 /// An idle character is walked in from this close, and on until `CLOSE_UNTIL`: full auto also
 /// idles inside `WALK_UNTIL` (seen: 19 s at 8.8 m and at 10.6 m), attacking from about 5 m; it
 /// also idled 10-17 s at 5-6 m.
@@ -479,6 +481,9 @@ pub fn tick() {
         return;
     }
     let start_from = if idle { CLOSE_FROM } else { WALK_FROM };
+    if walking && !state.closing && far < WALK_UNTIL {
+        state.closing = true;
+    }
     let until = if state.closing { CLOSE_UNTIL } else { WALK_UNTIL };
     // Closing in ends once full auto does something itself (attacks, dodges).
     let acting = current_action
