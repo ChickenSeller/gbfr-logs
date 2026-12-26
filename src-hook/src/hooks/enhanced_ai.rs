@@ -154,6 +154,11 @@ const REACH_MIN: usize = 8;
 const IDLE_BEYOND: f32 = 1.5;
 const STUCK_BEYOND: f32 = 1.0;
 const STUCK_FOR: Duration = Duration::from_millis(1000);
+/// Stuck this long, a character is closed in on even within its reach: Pl0700 swung 6 s at
+/// 7.3 m and 5 s at 5.2 m hitting nothing while its hits' median was 7.2 m. Such a close-in goes
+/// at least `CLOSER_STEP` nearer than where it stood.
+const STUCK_LONG: Duration = Duration::from_millis(2000);
+const CLOSER_STEP: f32 = 2.0;
 const STILL_WITHIN: f32 = 0.5;
 /// A close-in that has come no `CLOSER_BY` nearer and moved the character no `STILL_WITHIN`
 /// for this long is against the enemy's body (a big boss is measured from its middle: walks
@@ -212,6 +217,8 @@ struct State {
     started_in: Option<u32>,
     /// Hits by the character when the walk began: a close-in ends once it hits something.
     walk_hits: u32,
+    /// Where a close-in from stuck ends, nearer than where the character stood.
+    close_to: Option<f32>,
     /// How near the target was, where the character was, and when, the last time a close-in
     /// got somewhere.
     closer: Option<(f32, [f32; 3], Instant)>,
@@ -248,6 +255,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     still: None,
     started_in: None,
     walk_hits: 0,
+    close_to: None,
     closer: None,
     reach_of: 0,
     seen_hits: 0,
@@ -273,6 +281,7 @@ pub fn set_enabled(enabled: bool) {
 fn stop(state: &mut State) {
     state.closing = false;
     state.started_in = None;
+    state.close_to = None;
     state.closer = None;
     state.detour = None;
     state.detours = 0;
@@ -405,11 +414,36 @@ static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0)
 static HIT_TOTAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Called for every damage event with the hitting member's own actor.
-pub fn count_hit(actor: usize) {
+/// `source` is the actor that dealt it: the member itself, or one of its shots or pets.
+pub fn count_hit(actor: usize, source: usize) {
     if actor != 0 && actor == HIT_ACTOR.load(Ordering::Relaxed) {
         HITS.fetch_add(1, Ordering::Relaxed);
-        HIT_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if source == actor || !is_pet(source) {
+            HIT_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+/// Whether a hit's source acts on its own, wherever the member stands: Ferry's ghosts hit while
+/// she idles 8-10 m off, which ended close-ins at once and drew her reach out to where she
+/// stood. Shots are the member's own.
+fn is_pet(source: usize) -> bool {
+    static PETS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+    let Some(vtable) = read_process_value::<usize>(source as *const usize) else {
+        return false;
+    };
+    let mut known = PETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, pet)) = known.iter().find(|(v, _)| *v == vtable) {
+        return *pet;
+    }
+    let pet = super::rtti::class_name(source).is_some_and(|name| name.ends_with("Ghost"));
+    info!(
+        "Enhanced AI: hits by {} count as {}",
+        super::rtti::class_name(source).unwrap_or_default(),
+        if pet { "a pet's" } else { "the member's own" }
+    );
+    known.push((vtable, pet));
+    pet
 }
 
 /// Runs every frame the overlay draws; does its work a few times a second while on.
@@ -498,12 +532,14 @@ pub fn tick() {
         state.reach.push(far);
     }
     let close_until = median(&state.reach).map_or(CLOSE_UNTIL, |m| m.max(CLOSE_UNTIL));
-    let stuck = current_action
+    let still_for = state
+        .still
+        .map_or(Duration::ZERO, |(since, _, _)| now.duration_since(since));
+    let in_stuck_action = current_action
         .as_ref()
-        .is_some_and(|(_, name)| STUCK_ACTIONS.contains(&name.as_str()))
-        && state
-            .still
-            .is_some_and(|(since, _, _)| now.duration_since(since) >= STUCK_FOR);
+        .is_some_and(|(_, name)| STUCK_ACTIONS.contains(&name.as_str()));
+    let stuck = in_stuck_action && still_for >= STUCK_FOR;
+    let stuck_long = in_stuck_action && still_for >= STUCK_LONG;
     // DIAGNOSTIC: what the character does and how far everything is, once a second.
     if state
         .reported
@@ -622,6 +658,8 @@ pub fn tick() {
     }
     let start_from = if idle {
         CLOSE_FROM.max(close_until + IDLE_BEYOND)
+    } else if stuck_long {
+        STUCK_FROM
     } else if stuck {
         STUCK_FROM.max(close_until + STUCK_BEYOND)
     } else {
@@ -631,7 +669,7 @@ pub fn tick() {
         state.closing = true;
     }
     let until = if state.closing {
-        close_until
+        state.close_to.unwrap_or(close_until)
     } else {
         WALK_UNTIL
     };
@@ -759,13 +797,14 @@ pub fn tick() {
     if !walking {
         state.closing = (idle || stuck) && far <= WALK_FROM;
         state.walk_hits = hit_total;
+        state.close_to = stuck.then(|| (far - CLOSER_STEP).min(close_until).max(CLOSE_UNTIL));
         state.started_in = if stuck {
             current_action.as_ref().map(|(id, _)| *id)
         } else {
             None
         };
         info!(
-            "Enhanced AI: {} is {far:.1} m from its target{}: walking to it by {} (closing to {close_until:.1} m)",
+            "Enhanced AI: {} is {far:.1} m from its target{}: walking to it by {} (closing to {:.1} m)",
             character.class,
             if idle {
                 " and idle".to_string()
@@ -779,7 +818,8 @@ pub fn tick() {
             } else {
                 String::new()
             },
-            crate::overlay::gamepad::steer_via()
+            crate::overlay::gamepad::steer_via(),
+            if state.closing { state.close_to.unwrap_or(close_until) } else { WALK_UNTIL },
         );
         state.walking = Some(character.instance);
         let _ = crate::overlay::gamepad::take_steer_stats();

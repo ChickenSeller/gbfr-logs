@@ -191,7 +191,10 @@ impl OnProcessDamageHook {
         }
 
         // DIAGNOSTIC: hits by each party member's own actor, for enhanced AI's status line.
-        super::enhanced_ai::count_hit(identity_actor as usize);
+        super::enhanced_ai::count_hit(
+            identity_actor as usize,
+            source_specified_instance_ptr as usize,
+        );
         // Damage is dealt only in a quest: items from now on are the quest's, also when the
         // hook was injected after the quest loaded.
         super::loot::in_battle();
